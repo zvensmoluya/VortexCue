@@ -20,6 +20,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,6 +75,7 @@ import io.github.zvensmoluya.vortexcue.subtitle.SubtitleTimeline
 import io.github.zvensmoluya.vortexcue.text.TextImportCoordinator
 import io.github.zvensmoluya.vortexcue.text.TimelineRevisionReader
 import io.github.zvensmoluya.vortexcue.synctext.GeneratedTextPresentation
+import io.github.zvensmoluya.vortexcue.synctext.SyncTextRepository
 import io.github.zvensmoluya.vortexcue.synctext.SyncTextDiagnosticEventType
 import io.github.zvensmoluya.vortexcue.ui.player.PlayerScreen
 import io.github.zvensmoluya.vortexcue.ui.player.GlowCalibrationScreen
@@ -190,8 +192,6 @@ internal fun VortexCueApp(
     var displayProfile by remember { mutableStateOf(DisplayProfile.Balanced) }
     var glowCalibrationCompleted by remember { mutableStateOf(false) }
     var glowGestureHintSeen by remember { mutableStateOf(false) }
-    var primarySubtitle by remember { mutableStateOf<LoadedSubtitle?>(null) }
-    var secondarySubtitle by remember { mutableStateOf<LoadedSubtitle?>(null) }
     var sleepTimerRevision by remember { mutableIntStateOf(0) }
     val playlistListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
     val playlistDetailListState = rememberSaveable(playlistViewId, saver = LazyListState.Saver) { LazyListState() }
@@ -217,99 +217,29 @@ internal fun VortexCueApp(
         remember(repository, currentContentId) {
             currentContentId?.let(repository::observeDetails) ?: flowOf(null)
         }
-    val currentDetails by currentDetailsFlow.collectAsState(initial = null)
+    val currentDetails by key(currentContentId) { currentDetailsFlow.collectAsState(initial = null) }
     val currentUnit = currentDetails?.contentUnit
     val selectedPrimaryTrack = currentDetails?.selectedTrack(TextTrackSlot.Primary)
     val selectedSecondaryTrack = currentDetails?.selectedTrack(TextTrackSlot.Secondary)
     val generatedSlotId = selectedPrimaryTrack?.locator?.generatedSlotId
-    val generatedPresentationFlow =
-        remember(container.syncTextRepository, generatedSlotId) {
-            generatedSlotId?.let(container.syncTextRepository::observePresentation) ?: flowOf(null)
-        }
-    val generatedPresentation by generatedPresentationFlow.collectAsState(initial = null)
-    var effectiveGeneratedPresentation by remember(currentContentId, generatedSlotId) {
-        mutableStateOf<GeneratedTextPresentation?>(null)
-    }
-    var deferredGeneratedResultId by remember(currentContentId, generatedSlotId) {
-        mutableStateOf<String?>(null)
-    }
-    var deferredAtCueKey by remember(currentContentId, generatedSlotId) {
-        mutableStateOf<String?>(null)
-    }
+    val cuePositionMs = (playback.positionMs + (currentDetails?.subtitleOffsetMs ?: 0L)).coerceAtLeast(0L)
     val loadedGeneratedText =
-        remember(
-            effectiveGeneratedPresentation?.result?.resultId,
-            effectiveGeneratedPresentation?.result?.presentationMode,
-        ) {
-            effectiveGeneratedPresentation?.let { presentation ->
-                LoadedGeneratedText(
-                    resultId = presentation.result.resultId,
-                    slotId = presentation.result.slotId,
-                    sourceTimeline = SubtitleTimeline(presentation.sourceCues),
-                    targetTimeline = presentation.targetCues?.let(::SubtitleTimeline),
-                    presentationMode = presentation.result.presentationMode,
-                    completeness = presentation.result.completeness,
-                )
-            }
+        rememberGeneratedText(container.syncTextRepository, generatedSlotId, cuePositionMs, playback.isPlaying)
+    val secondaryGeneratedText =
+        rememberGeneratedText(
+            container.syncTextRepository,
+            selectedSecondaryTrack?.locator?.generatedSlotId?.takeIf { loadedGeneratedText?.targetTimeline == null },
+            cuePositionMs,
+            playback.isPlaying,
+        )
+    val primarySubtitle =
+        rememberImportedSubtitle(currentContentId, selectedPrimaryTrack, timelineRevisionReader, repository)
+    val secondarySubtitle =
+        if (secondaryGeneratedText != null) {
+            LoadedSubtitle(secondaryGeneratedText.targetTimeline ?: secondaryGeneratedText.sourceTimeline)
+        } else {
+            rememberImportedSubtitle(currentContentId, selectedSecondaryTrack, timelineRevisionReader, repository)
         }
-    val effectiveGeneratedBoundaryTimeline =
-        loadedGeneratedText?.targetTimeline ?: loadedGeneratedText?.sourceTimeline
-    val effectiveCueKey =
-        effectiveGeneratedBoundaryTimeline
-            ?.resolve((playback.positionMs + (currentDetails?.subtitleOffsetMs ?: 0L)).coerceAtLeast(0L))
-            ?.let { cue -> "${cue.stableId}:${cue.startMs}:${cue.endMs}" }
-
-    LaunchedEffect(
-        generatedPresentation?.result?.resultId,
-        generatedPresentation?.result?.presentationMode,
-        playback.isPlaying,
-        effectiveCueKey,
-    ) {
-        val incoming = generatedPresentation
-        val current = effectiveGeneratedPresentation
-        when {
-            incoming == null -> {
-                effectiveGeneratedPresentation = null
-                deferredGeneratedResultId = null
-                deferredAtCueKey = null
-            }
-            current == null ||
-                current.result.resultId == incoming.result.resultId ||
-                !playback.isPlaying ||
-                effectiveCueKey == null -> {
-                effectiveGeneratedPresentation = incoming
-                deferredGeneratedResultId = null
-                deferredAtCueKey = null
-            }
-            deferredGeneratedResultId != incoming.result.resultId -> {
-                deferredGeneratedResultId = incoming.result.resultId
-                deferredAtCueKey = effectiveCueKey
-            }
-            deferredAtCueKey != effectiveCueKey -> {
-                effectiveGeneratedPresentation = incoming
-                deferredGeneratedResultId = null
-                deferredAtCueKey = null
-            }
-        }
-    }
-    LaunchedEffect(currentContentId, selectedPrimaryTrack?.stableId) {
-        primarySubtitle =
-            loadSelectedTrack(
-                contentId = currentContentId,
-                track = selectedPrimaryTrack,
-                timelineRevisionReader = timelineRevisionReader,
-                repository = repository,
-            )
-    }
-    LaunchedEffect(currentContentId, selectedSecondaryTrack?.stableId) {
-        secondarySubtitle =
-            loadSelectedTrack(
-                contentId = currentContentId,
-                track = selectedSecondaryTrack,
-                timelineRevisionReader = timelineRevisionReader,
-                repository = repository,
-            )
-    }
 
     val activeSession =
         currentDetails?.let {
@@ -989,6 +919,60 @@ internal fun VortexCueApp(
         state = syncTextUiState,
         onAction = dispatchSyncTextAction,
     )
+}
+
+@Composable
+private fun rememberGeneratedText(
+    repository: SyncTextRepository,
+    slotId: String?,
+    positionMs: Long,
+    isPlaying: Boolean,
+): LoadedGeneratedText? {
+    if (slotId == null) return null
+    return key(slotId) {
+        val flow = remember(repository) { repository.observePresentation(slotId) }
+        val incoming by flow.collectAsState(initial = null)
+        var visible by remember { mutableStateOf<GeneratedTextPresentation?>(null) }
+        val loaded =
+            remember(visible?.result?.resultId, visible?.result?.presentationMode) {
+                visible?.let { presentation ->
+                    LoadedGeneratedText(
+                        resultId = presentation.result.resultId,
+                        slotId = presentation.result.slotId,
+                        sourceTimeline = SubtitleTimeline(presentation.sourceCues),
+                        targetTimeline = presentation.targetCues?.let(::SubtitleTimeline),
+                        presentationMode = presentation.result.presentationMode,
+                        completeness = presentation.result.completeness,
+                    )
+                }
+            }
+        // Keep the current line until the next cue boundary when a new result arrives mid-playback.
+        val cue = (loaded?.targetTimeline ?: loaded?.sourceTimeline)?.resolve(positionMs)
+        val cueAtArrival = remember(incoming?.result?.resultId) { cue }
+        LaunchedEffect(incoming?.result?.resultId, incoming?.result?.presentationMode, isPlaying, cue) {
+            if (incoming == null || loaded == null || loaded.resultId == incoming?.result?.resultId ||
+                !isPlaying || cue == null || cue != cueAtArrival
+            ) {
+                visible = incoming
+            }
+        }
+        loaded
+    }
+}
+
+@Composable
+private fun rememberImportedSubtitle(
+    contentId: String?,
+    track: TimedTextTrack?,
+    timelineRevisionReader: TimelineRevisionReader,
+    repository: io.github.zvensmoluya.vortexcue.data.ContentRepository,
+): LoadedSubtitle? {
+    if (track?.locator?.revisionId == null) return null
+    var subtitle by remember(contentId, track.stableId, track.locator.revisionId) { mutableStateOf<LoadedSubtitle?>(null) }
+    LaunchedEffect(contentId, track.stableId, track.locator.revisionId) {
+        subtitle = loadSelectedTrack(contentId, track, timelineRevisionReader, repository)
+    }
+    return subtitle
 }
 
 private suspend fun loadSelectedTrack(

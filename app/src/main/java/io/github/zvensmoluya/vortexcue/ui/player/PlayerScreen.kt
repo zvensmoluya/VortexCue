@@ -212,23 +212,20 @@ internal fun PlayerScreen(
         } else {
             null
         }
-    val secondaryCue =
-        if (canDisplayTimedText) {
-            session.secondarySubtitle?.timeline?.resolve(cuePositionMs).takeIf { session.generatedText == null }
-        } else {
-            null
-        }
     val selectedPrimaryTrack = contentUnit?.selectedTrack(TextTrackSlot.Primary)
     val selectedSecondaryTrack = contentUnit?.selectedTrack(TextTrackSlot.Secondary)
     val primaryEmbeddedTrack =
         selectedPrimaryTrack?.takeIf { it.origin == TimedTextOrigin.Embedded }
     val secondaryEmbeddedTrack =
-        selectedSecondaryTrack?.takeIf { it.origin == TimedTextOrigin.Embedded && session.generatedText == null }
+        selectedSecondaryTrack?.takeIf { it.origin == TimedTextOrigin.Embedded }
     val hasPrimaryText = session.generatedText != null || session.subtitle != null || primaryEmbeddedTrack != null
-    val hasPairedSource =
-        session.generatedText?.targetTimeline != null &&
-            session.generatedText.presentationMode == TextPresentationMode.SourceTarget
-    val hasSecondaryText = hasPairedSource || session.generatedText == null && (session.secondarySubtitle != null || secondaryEmbeddedTrack != null)
+    val pairedTranslation = session.generatedText?.takeIf { it.targetTimeline != null }
+    val hasSecondaryText =
+        if (pairedTranslation != null) {
+            pairedTranslation.presentationMode == TextPresentationMode.SourceTarget
+        } else {
+            session.secondarySubtitle != null || secondaryEmbeddedTrack != null
+        }
     val primaryText =
         if (!canDisplayTimedText) {
             null
@@ -240,14 +237,14 @@ internal fun PlayerScreen(
             currentCue?.text
         }
     val secondaryText =
-        if (!canDisplayTimedText) {
+        if (!canDisplayTimedText || !hasSecondaryText) {
             null
-        } else if (hasPairedSource) {
+        } else if (pairedTranslation != null) {
             generatedSourceCue?.text
         } else if (secondaryEmbeddedTrack != null) {
             embeddedCueText.takeIf { embeddedCueTrackId == secondaryEmbeddedTrack.stableId }
         } else {
-            secondaryCue?.text
+            session.secondarySubtitle?.timeline?.resolve(cuePositionMs)?.text
         }
 
     when (surface) {
