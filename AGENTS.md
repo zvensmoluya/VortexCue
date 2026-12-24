@@ -1,53 +1,24 @@
-# Repository working agreement
+# VortexCue / 荧荧
 
-## General
+荧荧是为睡前聆听设计的 Android 本地播放器。声音继续，屏幕退场。没有字幕也能播放。
 
-- 默认使用中文沟通；代码、包名和标识符使用英文；提交标题使用英文，正文使用中文。
-- 使用仓库内的 Gradle Wrapper，不依赖全局 Gradle。
-- 不提交密钥、凭据、本机绝对路径、`local.properties`、构建产物或缓存。
+## 协作
 
-## Product context
+- 默认用中文沟通，代码、包名和标识符用英文。保留用户已有改动，只处理当前任务。
+- 涉及产品定位、用户流程、范围或架构时，先读[领域背景](docs/DOMAIN_CONTEXT.md)，再以[产品指南](docs/GUIDE.md)确认当前规格。背景和研究不自动产生需求。
+- 开发预览期允许重构未承诺的接口。替换旧路径时同步更新调用方、测试和相关文档，涉及持久化时核对已有数据的升级路径。
+- 保留用户原始媒体和字幕。不提交密钥、凭据、私人素材、本机绝对路径、`local.properties`、构建产物或缓存。
 
-- 涉及产品定位、用户流程、信息架构、范围取舍或产品相关架构调整时，先阅读 `docs/DOMAIN_CONTEXT.md`，再以 `docs/GUIDE.md` 确认当前行为和实施边界。
-- `docs/DOMAIN_CONTEXT.md` 记录长期领域背景和产品设计 DNA，不自动产生实现要求；与当前规格冲突时以 `docs/GUIDE.md` 为准。
+## 验证
 
-## Verification
+- 只用仓库的 Gradle Wrapper。按影响范围选用 `.\gradlew.bat testDebugUnitTest`、`.\gradlew.bat lint` 或 `.\gradlew.bat assembleDebug`。纯文档改动检查差异和链接即可。
+- 常规测试先设 `$env:VORTEX_LIVE_TEST='0'`。只有用户授权时才运行[真实服务测试](docs/ASR_TRANSLATION_LIVE_PROBE.md)或上传媒体。
+- 从当前实际入口验证用户能观察到的结果。例如点击播放后要确认已开播，仅检查队列变化不够。
+- 如实报告已执行的检查、未覆盖的原因和风险。涉及媒体、权限或生命周期时，说明[真机验证](docs/records/ANDROID_DEVICE_VALIDATION.md)结果或待测步骤。
 
-- 默认运行与改动直接相关、范围最小的验证；只有改动影响共享行为、构建或发布时才扩大范围。
-- 按需使用 `gradlew.bat testDebugUnitTest`、`gradlew.bat lint` 或 `gradlew.bat assembleDebug`，不要求每次全部运行。
-- 涉及设备、媒体或系统生命周期的行为，应记录所需的真机验证。
-- 无法运行某项检查时，明确说明原因和未覆盖的风险。
+## 默认提交并推送
 
-## Commits
-
-- 只有在用户明确要求时才创建提交。
-- 待提交内容包含多个独立逻辑变更时，拆成多个提交；相关的小改动可以保留在同一提交中。
-- 提交信息使用 Conventional Commits：`type(scope): summary`，无合适 scope 时省略。
-- 常用类型：`feat`、`fix`、`docs`、`test`、`refactor`、`build`、`ci`、`chore`。
-- summary 使用英文祈使语气，简短明确，不加句号。
-- 简单提交可以只写一行。简单提交仅指不改变代码行为、构建结果或公共约定的单一机械变更，例如：修正拼写、更新失效链接、调整纯格式、补充不改变含义的注释。
-- 代码行为、用户界面、构建配置、依赖版本、数据格式或架构发生变化时，无论改动行数多少，都不视为简单提交。
-- 非简单提交默认添加简短中文正文，说明目的、关键内容和已执行的验证；没有相关内容时不添加空模板字段。
-- 非简单提交正文至少包含两部分：变更目的，以及关键行为/兼容性影响；涉及测试、构建或发布时，单独列出实际执行的验证命令。
-- 正文应使用真实换行，禁止提交字面量 `\\n`、HTML 换行或把多项变更压缩成一句笼统描述。验证命令逐项使用反引号包裹，便于复制和审阅。
-- PowerShell 下不要把 `\\n` 当作换行转义；创建多段提交说明时使用多个 `git commit -m` 参数，或先生成临时提交说明文件后使用 `git commit -F`。临时文件不得提交。
-- 仓库没有 PR 流程，不依赖外部 PR 描述保存提交所需的上下文。
-
-简单提交示例：
-
-```text
-docs: fix broken TransVortex link
-docs: correct README typo
-chore: normalize line endings
-```
-
-非简单提交示例：
-
-```text
-build: bootstrap Android project
-
-建立单模块 Kotlin 与 Compose 工程，并加入 Gradle Wrapper。
-固定 Android 工具链版本，同时排除本机 SDK 路径和构建产物。
-
-验证：`gradlew.bat clean lint assembleDebug`
-```
+- 用户授权修改即授权提交并推送本次改动，包括文档。除非用户另有要求或存在实际阻塞，验证后直接提交并推送，无需再次确认。
+- 检查 `git diff --cached`，按独立变更拆分提交。采用 Conventional Commits，标题用英文祈使句，不加句号。除单一机械改动外，用中文正文说明目的、关键影响和实际验证，使用真实换行，命令逐项用反引号包裹。
+- 推送前用 `git show --format=fuller --stat HEAD` 复核提交。只推本次改动到当前分支的上游（`main` 对应 `origin/main`）。新分支推到 `origin` 同名分支并设置上游，不擅自强推。
+- 推送后核对远端并报告提交哈希。受阻时说明原因和本地状态。
