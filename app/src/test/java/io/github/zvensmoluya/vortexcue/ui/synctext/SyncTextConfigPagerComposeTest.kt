@@ -21,8 +21,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import io.github.zvensmoluya.vortexcue.synctext.TranslationReasoningLevel
+import io.github.zvensmoluya.vortexcue.synctext.AsrProfile
+import io.github.zvensmoluya.vortexcue.synctext.CredentialMetadata
+import io.github.zvensmoluya.vortexcue.synctext.CredentialPurpose
 import io.github.zvensmoluya.vortexcue.synctext.DiscoveredTranslationModel
+import io.github.zvensmoluya.vortexcue.synctext.TranslationReasoningLevel
 import io.github.zvensmoluya.vortexcue.ui.theme.VortexCueTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -63,6 +66,30 @@ class SyncTextConfigPagerComposeTest {
         compose.waitForIdle()
         compose.onNodeWithTag("sync-text-translation-page").assertIsDisplayed()
         compose.onNodeWithTag("sync-text-config-tab-0").assertIsSelected()
+    }
+
+    @Test
+    fun selectingMaiKeepsTheOpenRouterCredentialAndCommitsTheNewProfile() {
+        val credential = CredentialMetadata("asr", "OpenRouter", CredentialPurpose.Asr, "****", 0L, 0L)
+        var saved: SyncTextConfigDraft? = null
+        compose.setContent {
+            VortexCueTheme {
+                SyncTextConfigPage(
+                    state = SyncTextUiState(credentials = listOf(credential)),
+                    onAction = { if (it is SyncTextAction.SaveConfig) saved = it.draft },
+                )
+            }
+        }
+
+        compose.onNodeWithTag("sync-text-config-tab-1").performClick()
+        compose.onNodeWithText("Whisper large-v3").assertIsDisplayed().performClick()
+        compose.onNodeWithText("MAI-Transcribe 2.5（实验）").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("MAI-Transcribe 2.5（实验）").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(AsrProfile.OpenRouterMaiTranscribe25V1, saved?.asrProfile)
+            assertEquals(credential.credentialId, saved?.asrCredentialId)
+        }
     }
 
     @Test

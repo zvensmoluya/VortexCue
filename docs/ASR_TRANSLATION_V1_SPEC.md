@@ -29,7 +29,7 @@ V1 不包含：
 
 `SyncTextScheme` 是一个命名完整方案，保存：
 
-- Whisper 或实验 Grok ASR profile；
+- Whisper 或实验性的 Qwen3 ASR 1.7B、MAI-Transcribe 2.5 ASR profile；
 - ASR 凭据引用；
 - 翻译协议、HTTPS Endpoint、Model 和翻译凭据引用；
 - 默认目标语言与展示模式。
@@ -137,12 +137,13 @@ Endpoint 可以使用界面模板或自定义 HTTPS 地址。Model 只允许手�
 
 ## 6. ASR 与媒体
 
-Whisper 是主线 profile，Grok 使用相同窗口策略并明确标记实验。固定 profile 参数为：
+Whisper 是默认 profile。任务创建时冻结所选 profile 和窗口参数。
 
-- 300 秒上传窗口；
+- Whisper 使用 300 秒上传窗口，Qwen3 ASR 1.7B 和 MAI-Transcribe 2.5 使用 175 秒上传窗口；
+- MAI 通过 OpenRouter 请求 `verbose_json` 和 `["word"]`，独立解析 `words` 数组。句末标点、超过 800 毫秒的停顿、6 秒或 72 字符上限触发分句。零时长标点附到前一词，保留其时间。明确空白的响应可以完成静音窗口，有文字却没有有效词时间轴时报告时间轴错误；
 - 相邻窗口 3 秒 overlap，上传区间与结果所有权区间分离；
 - 单请求 base64 编码上限 24 MiB；
-- 容量失败只允许把原始窗口二分一次为约 150 秒；子窗口不递归切分，再次容量失败按模型或供应商不兼容终止；
+- 容量失败只允许把原始窗口二分一次，子窗口不递归切分，再次容量失败按模型或供应商不兼容终止；
 - 限流、超时、连接错误或 5xx 只重试同一窗口，不触发切分；
 - ASR 最多并发 2，实际编码音频总在途不超过 32 MiB；
 - 限流、超时、连接错误或 5xx 后，本次 runner 自动降为并发 1；
@@ -210,4 +211,4 @@ gradlew.bat assembleDebug
 
 真机只做一次短主线：短媒体、Whisper、Responses、自动源语言、`zh-CN`、原文先发布、目标结果启用、纯译文 / 对照切换及重启恢复。
 
-Grok、长媒体、重启中断、计费网络，以及 Anthropic / Chat / Google 的真实 Endpoint 进入后续人工矩阵，不阻塞首条 Whisper + Responses 主线。
+Qwen3 ASR、MAI-Transcribe、长媒体、重启中断、计费网络，以及 Anthropic / Chat / Google 的真实 Endpoint 进入后续人工矩阵，不阻塞首条 Whisper + Responses 主线。

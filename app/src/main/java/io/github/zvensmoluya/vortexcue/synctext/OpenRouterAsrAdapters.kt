@@ -50,6 +50,7 @@ internal fun defaultOpenRouterAsrAdapterRegistry() =
         listOf(
             OpenRouterWhisperLargeV3AsrAdapter,
             OpenRouterQwen3Asr17BAdapter,
+            OpenRouterMaiTranscribe25Adapter,
         ),
     )
 
@@ -57,7 +58,7 @@ internal object OpenRouterWhisperLargeV3AsrAdapter : OpenRouterAsrAdapter {
     override val profile = AsrProfile.OpenRouterWhisperV1
 
     override fun requestSpec(request: AsrRequest): OpenRouterAsrRequestSpec =
-        segmentRequestSpec(request)
+        timestampRequestSpec(request)
 
     override fun parseResponse(
         root: JsonObject,
@@ -74,7 +75,7 @@ internal object OpenRouterQwen3Asr17BAdapter : OpenRouterAsrAdapter {
     override val profile = AsrProfile.OpenRouterQwen3Asr17BV1
 
     override fun requestSpec(request: AsrRequest): OpenRouterAsrRequestSpec =
-        segmentRequestSpec(request)
+        timestampRequestSpec(request)
 
     override fun parseResponse(
         root: JsonObject,
@@ -86,13 +87,65 @@ internal object OpenRouterQwen3Asr17BAdapter : OpenRouterAsrAdapter {
         )
 }
 
-private fun OpenRouterAsrAdapter.segmentRequestSpec(request: AsrRequest): OpenRouterAsrRequestSpec {
+/** MAI segments can span the entire upload, including long pauses between unrelated utterances. */
+internal object OpenRouterMaiTranscribe25Adapter : OpenRouterAsrAdapter {
+    override val profile = AsrProfile.OpenRouterMaiTranscribe25V1
+
+    override fun requestSpec(request: AsrRequest) = timestampRequestSpec(request)
+
+    override fun parseResponse(root: JsonObject, requestedLanguage: String?) =
+        OpenRouterParsedAsrResponse(
+            timeline = parseWords(root),
+            detectedLanguage = normalizeLanguageTag(root.detectedLanguage(), requestedLanguage),
+        )
+
+    private fun parseWords(root: JsonObject): List<AsrTimestampedToken> {
+        val words = root["words"]?.let { it as? JsonArray ?: throw timelineFailure("Invalid MAI words") }
+        if (words.isNullOrEmpty()) {
+            // For silence Azure omits words and sends a single blank segment.
+            val emptyTimeline =
+                if ("segments" in root) parseSegmentTimeline(root, "MAI").isEmpty() else words != null
+            if (emptyTimeline && root.string("text")?.isBlank() == true) return emptyList()
+            throw timelineFailure("MAI response omitted word timestamps")
+        }
+        val tokens = mutableListOf<AsrTimestampedToken>()
+        for (element in words) {
+            val value = element as? JsonObject ?: throw timelineFailure("Invalid MAI word")
+            val word = value.string("word")?.trim() ?: throw timelineFailure("Missing MAI word")
+            if (word.isEmpty()) continue
+            val start = (value["start"] as? JsonPrimitive)?.doubleOrNull
+            val end = (value["end"] as? JsonPrimitive)?.doubleOrNull
+            if (start == null || end == null || !start.isFinite() || !end.isFinite() || start < 0 || end < start) {
+                throw timelineFailure("Invalid MAI word timestamps")
+            }
+            val startMs = secondsToMilliseconds(start)
+            val endMs = secondsToMilliseconds(end)
+            if (endMs > startMs) {
+                tokens += AsrTimestampedToken(startMs, endMs, word)
+            } else if (tokens.isNotEmpty() && word.none(Char::isLetterOrDigit)) {
+                // Japanese punctuation is a separate zero-length token. Preserve it without extending the cue.
+                val previous = tokens.last()
+                tokens[tokens.lastIndex] = previous.copy(text = previous.text + word)
+            } else {
+                throw timelineFailure("MAI word has no duration")
+            }
+        }
+        if (tokens.isEmpty()) throw timelineFailure("MAI response contained no timed words")
+        return tokens
+    }
+}
+
+private fun OpenRouterAsrAdapter.timestampRequestSpec(request: AsrRequest): OpenRouterAsrRequestSpec {
     require(request.profile == profile) { "$profile adapter cannot handle ${request.profile}" }
     return OpenRouterAsrRequestSpec(
         modelId = profile.modelId,
         language = request.sourceLanguage?.let { LanguageTags.normalize(it).substringBefore('-') },
         responseFormat = "verbose_json",
-        timestampGranularity = "segment",
+        timestampGranularity =
+            when (profile.timelineStrategy) {
+                AsrTimelineStrategy.Segment -> "segment"
+                AsrTimelineStrategy.Word -> "word"
+            },
     )
 }
 

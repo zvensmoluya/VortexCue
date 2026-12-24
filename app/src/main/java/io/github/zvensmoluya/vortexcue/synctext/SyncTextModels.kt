@@ -48,6 +48,14 @@ enum class AsrProfile(
         windowDurationMs = 175_000L,
         windowOverlapMs = 3_000L,
     ),
+    OpenRouterMaiTranscribe25V1(
+        provider = AsrProvider.OpenRouter,
+        modelId = "microsoft/mai-transcribe-2.5",
+        experimental = true,
+        timelineStrategy = AsrTimelineStrategy.Word,
+        windowDurationMs = 175_000L,
+        windowOverlapMs = 3_000L,
+    ),
     OpenAiWhisperV1(
         provider = AsrProvider.OpenAi,
         modelId = "whisper-1",

@@ -10,6 +10,23 @@ import org.junit.Test
 
 class AsrPlanningTest {
     @Test
+    fun `MAI preserves sentence boundaries even when the speaker barely pauses`() {
+        val cues =
+            AsrTimelineMerger.wordsToCues(
+                listOf(
+                    AsrTimestampedToken(100, 300, "いい"),
+                    AsrTimestampedToken(300, 450, "よ。"),
+                    AsrTimestampedToken(500, 950, "本当？"),
+                    AsrTimestampedToken(960, 1100, "Yes,"),
+                    AsrTimestampedToken(1200, 1500, "really."),
+                ),
+            )
+
+        assertEquals(listOf("いいよ。", "本当？", "Yes, really."), cues.map { it.text })
+        assertEquals(listOf(450L, 950L, 1500L), cues.map { it.endMs })
+    }
+
+    @Test
     fun `qwen uses 175 second windows with 3 second overlap`() {
         assertEquals(175_000L, AsrProfile.OpenRouterQwen3Asr17BV1.windowDurationMs)
         assertEquals(3_000L, AsrProfile.OpenRouterQwen3Asr17BV1.windowOverlapMs)

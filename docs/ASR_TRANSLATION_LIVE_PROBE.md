@@ -22,7 +22,8 @@ At least one provider key is required when the probe is enabled:
 money or require network access.
 
 `VORTEX_LIVE_ASR_PROFILE` selects the production model adapter. OpenRouter currently accepts
-`OpenRouterWhisperV1` (the default) or `OpenRouterQwen3Asr17BV1`.
+`OpenRouterWhisperV1` (the default), `OpenRouterQwen3Asr17BV1` and `OpenRouterMaiTranscribe25V1`.
+Use the profile name exactly. Unknown names, including model slugs, fall back to Whisper.
 
 ## Run on Windows
 
@@ -63,15 +64,16 @@ network consent, background execution, and process restart behavior.
 ## Run a local media excerpt
 
 `LiveMediaPipelineTest` exercises a representative local excerpt through real ASR, timeline merging,
-translation batch planning, the production prompts, and strict response validation. It requires both
-provider configurations plus `ffmpeg` on `PATH` (or `VORTEX_LIVE_FFMPEG` pointing to the executable).
+translation batch planning, the production prompts, and strict response validation. The full pipeline
+requires both provider configurations plus `ffmpeg` on `PATH` (or `VORTEX_LIVE_FFMPEG` pointing to the executable).
+Set `VORTEX_LIVE_MEDIA_ASR_ONLY=1` to stop after stitching. In this mode only the ASR key is needed.
 
 Set `VORTEX_LIVE_MEDIA_TEST=1` and `VORTEX_LIVE_MEDIA_FILE` to one local audio file. The separate
 media switch prevents a saved path from making normal provider smoke runs upload a long excerpt.
 The optional start and duration values default to the first 225 seconds. The host test plans the
 requested range with the production fixed-window planner, converts each upload window to a temporary
-16 kHz mono WAV, and never uploads the original file. A range longer than 300 seconds intentionally
-exercises overlap ownership and cross-window merge behavior.
+16 kHz mono WAV, and never uploads the original file. To exercise overlapping windows, use more than
+175 seconds for MAI and Qwen3 ASR, or more than 300 seconds for Whisper.
 
 ```powershell
 $env:VORTEX_LIVE_MEDIA_TEST="1"
@@ -85,3 +87,8 @@ $env:VORTEX_LIVE_MEDIA_SOURCE_LANGUAGE="ja"
 
 The local transcript/translation comparison is written below `app/build/reports/live-provider/`,
 which is excluded from Git. This host-side conversion does not replace Android decoder coverage.
+
+For the MAI word-timestamp experiment, set `VORTEX_LIVE_ASR_PROFILE=OpenRouterMaiTranscribe25V1`
+and `VORTEX_LIVE_MEDIA_ASR_ONLY=1` before running the media test. Use `--rerun` on the test task
+when changing environment variables to avoid reusing Gradle's previous test result.
+See the [OpenRouter ASR comparison](records/ASR_OPENROUTER_2026-12-25.md) for the fixture design and findings.

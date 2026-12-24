@@ -1740,7 +1740,7 @@ private fun AsrModelPicker(
             SheetTitle("识别模型")
             options.forEach { profile ->
                 SheetChoiceRow(
-                    title = profile.displayModelLabel(),
+                    title = profile.displayLabel(),
                     selected = profile == value,
                     onClick = {
                         onValueChange(profile)
@@ -2262,13 +2262,7 @@ private fun AsrProfile.displayLabel(): String =
     when (this) {
         AsrProfile.OpenRouterWhisperV1 -> "Whisper large-v3"
         AsrProfile.OpenRouterQwen3Asr17BV1 -> "Qwen3 ASR 1.7B"
-        AsrProfile.OpenAiWhisperV1 -> "Whisper-1"
-    }
-
-private fun AsrProfile.displayModelLabel(): String =
-    when (this) {
-        AsrProfile.OpenRouterWhisperV1 -> "Whisper large-v3"
-        AsrProfile.OpenRouterQwen3Asr17BV1 -> "Qwen3 ASR 1.7B"
+        AsrProfile.OpenRouterMaiTranscribe25V1 -> "MAI-Transcribe 2.5（实验）"
         AsrProfile.OpenAiWhisperV1 -> "Whisper-1"
     }
 

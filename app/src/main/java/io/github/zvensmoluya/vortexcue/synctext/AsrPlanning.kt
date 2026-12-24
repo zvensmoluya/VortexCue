@@ -205,6 +205,7 @@ object AsrTimelineMerger {
             val current = groups.lastOrNull()
             val shouldBreak =
                 current == null ||
+                    current.last().text.lastOrNull() in SentenceEndings ||
                     word.startMs - current.last().endMs > 800L ||
                     word.endMs - current.first().startMs > 6_000L ||
                     current.sumOf { it.text.length } + word.text.length > 72
@@ -240,8 +241,11 @@ object AsrTimelineMerger {
             }
         }.trim()
 
+    private val SentenceEndings = setOf('。', '！', '？', '!', '?', '.')
+
     private fun shouldSeparateWords(previous: Char, next: Char): Boolean =
-        previous.isLetterOrDigit() && next.isLetterOrDigit() && !previous.isCjk() && !next.isCjk()
+        (previous.isLetterOrDigit() || previous in ",;:") &&
+            next.isLetterOrDigit() && !previous.isCjk() && !next.isCjk()
 
     private fun Char.isCjk(): Boolean =
         this in '\u3040'..'\u30ff' ||
