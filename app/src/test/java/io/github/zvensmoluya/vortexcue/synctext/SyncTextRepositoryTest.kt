@@ -1,10 +1,12 @@
 package io.github.zvensmoluya.vortexcue.synctext
 
-import io.github.zvensmoluya.vortexcue.core.model.TimedTextReadiness
+import android.net.Uri
 import androidx.room3.Room
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import io.github.zvensmoluya.vortexcue.core.model.SubtitleSourceRef
 import io.github.zvensmoluya.vortexcue.core.model.TextSelectionMode
 import io.github.zvensmoluya.vortexcue.core.model.TextTrackSlot
+import io.github.zvensmoluya.vortexcue.core.model.TimedTextReadiness
 import io.github.zvensmoluya.vortexcue.data.db.ActiveMediaLocatorEntity
 import io.github.zvensmoluya.vortexcue.data.db.ContentEntity
 import io.github.zvensmoluya.vortexcue.data.db.ContentIdentityEntity
@@ -23,6 +25,7 @@ import io.github.zvensmoluya.vortexcue.text.TextArtifactFile
 import io.github.zvensmoluya.vortexcue.text.TextArtifactKind
 import io.github.zvensmoluya.vortexcue.text.TextArtifactPayload
 import io.github.zvensmoluya.vortexcue.text.TextArtifactStore
+import io.github.zvensmoluya.vortexcue.text.TextImportCoordinator
 import io.github.zvensmoluya.vortexcue.text.TextStorageRepository
 import io.github.zvensmoluya.vortexcue.text.TimelineRevisionReader
 import java.io.File
@@ -46,6 +49,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 class SyncTextRepositoryTest {
@@ -922,7 +926,7 @@ class SyncTextTaskRunnerRecoveryTest {
         assertEquals(178_000L, published.cues.single().endMs)
     }
 
-    private suspend fun submitCombinedTask(): GenerationTaskSummary {
+    private suspend fun prepareTranslation(): SyncTextScheme {
         insertAudioContent(durationMs = 100_000L)
         repository.saveCredential("asr-combined", "ASR", CredentialPurpose.Asr, "asr-secret")
         repository.saveCredential(
@@ -931,18 +935,21 @@ class SyncTextTaskRunnerRecoveryTest {
             CredentialPurpose.Translation,
             "translation-secret",
         )
-        val scheme =
-            repository.createScheme(
-                name = "Combined",
-                asrProfile = AsrProfile.OpenRouterWhisperV1,
-                asrCredentialId = "asr-combined",
-                translationProtocol = TranslationProtocol.Responses,
-                translationEndpoint = "https://example.test/v1/responses",
-                translationModel = "model",
-                translationCredentialId = "translation-combined",
-                defaultTargetLanguage = "zh-CN",
-                isDefault = true,
-            )
+        return repository.createScheme(
+            name = "Combined",
+            asrProfile = AsrProfile.OpenRouterWhisperV1,
+            asrCredentialId = "asr-combined",
+            translationProtocol = TranslationProtocol.Responses,
+            translationEndpoint = "https://example.test/v1/responses",
+            translationModel = "model",
+            translationCredentialId = "translation-combined",
+            defaultTargetLanguage = "zh-CN",
+            isDefault = true,
+        )
+    }
+
+    private suspend fun submitCombinedTask(): GenerationTaskSummary {
+        val scheme = prepareTranslation()
         return repository.submit(
             GenerationRequest(
                 contentId = RunnerContentId,
@@ -952,6 +959,42 @@ class SyncTextTaskRunnerRecoveryTest {
                 mediaLocatorId = RunnerLocatorId,
             ),
         )
+    }
+
+    @Test
+    fun `manual subtitles translate directly from the imported revision without ASR`() = runBlocking {
+        val scheme = prepareTranslation()
+        credentials.delete(scheme.asrCredentialId)
+        val importer = TextImportCoordinator(
+            RuntimeEnvironment.getApplication(),
+            database,
+            textStorage,
+            inputReader = { "1\n00:00:01,000 --> 00:00:02,000\n原文です\n".encodeToByteArray() },
+        )
+        val track = importer.importManual(
+            RunnerContentId,
+            TextTrackSlot.Primary,
+            SubtitleSourceRef(Uri.parse("content://test/source.srt"), "source.srt", "application/x-subrip"),
+        )
+        val task = repository.submitTranslationFromTrack(RunnerContentId, track.trackId, "zh-CN")
+        val snapshot = requireNotNull(database.syncTextDao().taskSnapshot(task.taskId))
+        assertEquals(track.revisionId, snapshot.inputSourceRevisionId)
+        assertEquals(track.trackId, snapshot.activationTrackId)
+        assertFalse(snapshot.allowAsrFallback)
+        assertFalse(snapshot.allowMeteredNetwork)
+        val adapter = TestTranslationAdapter()
+        val engine = RecoveringAsrEngine()
+        assertTrue(runner(engine, translationAdapter = adapter).runUntilIdle())
+        assertEquals(0, engine.calls(0))
+        assertEquals(1, adapter.calls.get())
+        assertTrue(adapter.lastRequest?.userPrompt?.contains("原文です") == true)
+        val slot = database.syncTextDao().generatedSlotsForTarget(RunnerContentId, "zh-CN").single()
+        val result = requireNotNull(repository.loadPresentation(slot.slotId))
+        assertEquals(track.revisionId, result.result.sourceRevisionId)
+        assertEquals("translated", result.targetCues?.single()?.text)
+        assertEquals(1_000L, result.targetCues?.single()?.startMs)
+        val selected = database.contentDao().textSelections(RunnerContentId).single().selectedTrackId
+        assertEquals(slot.slotId, database.contentDao().textTracks(RunnerContentId).single { it.trackId == selected }.generatedSlotId)
     }
 
     @Test

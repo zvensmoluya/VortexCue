@@ -616,6 +616,35 @@ class SyncTextRepository(
         )
     }
 
+    suspend fun submitTranslationFromTrack(
+        contentId: String,
+        trackId: String,
+        targetLanguage: String,
+    ): GenerationTaskSummary {
+        val track = requireNotNull(contentDao.textTracks(contentId).firstOrNull { it.trackId == trackId }) {
+            "所选文字已不可用，请重新选择"
+        }
+        track.generatedSlotId?.let { slotId ->
+            return submitTranslationFromSlot(slotId, targetLanguage = targetLanguage, activationTrackId = trackId)
+        }
+        val revision = requireNotNull(track.revisionId?.let { textStorage.revision(it) }) {
+            "所选原文不可用，请重新导入"
+        }
+        require(revision.role == TimelineRole.Source) { "请选择原文进行翻译" }
+        return submitTranslationRevision(
+            contentId = contentId,
+            sourceRevisionId = revision.revisionId,
+            sourceRevisionHash = revision.contentHash,
+            sourceLanguage = track.language,
+            sourceResultId = null,
+            schemeId = null,
+            targetLanguage = targetLanguage,
+            presentationMode = null,
+            allowMeteredNetwork = false,
+            activationTrackId = trackId,
+        )
+    }
+
     suspend fun submitTranslationFromSlot(
         slotId: String,
         schemeId: String? = null,
@@ -670,7 +699,7 @@ class SyncTextRepository(
         require(credentials.contains(credentialId)) { "Translation credential is unavailable" }
         val normalizedTarget = LanguageTags.normalize(targetLanguage ?: scheme.defaultTargetLanguage)
         require(LanguageTags.normalizeOrNull(sourceLanguage) != normalizedTarget) {
-            "Source and target languages are the same"
+            "源语言与目标语言相同，无需翻译"
         }
         val mode = presentationMode ?: scheme.defaultPresentationMode.enumValueOr(TextPresentationMode.TargetOnly)
         val dedupeKey = translationDedupeKey(contentId, sourceRevisionId, normalizedTarget)

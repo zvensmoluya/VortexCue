@@ -129,6 +129,8 @@ sealed interface SyncTextAction {
 
     data object ClearMessage : SyncTextAction
 
+    data object ImportFailed : SyncTextAction
+
     data class DiscoverTranslationModels(
         val protocol: TranslationProtocol,
         val endpoint: String,
@@ -191,8 +193,7 @@ sealed interface SyncTextAction {
 
     data class TranslateForContent(
         val contentId: String,
-        val sourceSlotId: String,
-        val activationTrackId: String?,
+        val trackId: String,
     ) : SyncTextAction
 
     data class RegenerateFromAudio(
@@ -302,6 +303,9 @@ class SyncTextUiController(
                 )
             }
             SyncTextAction.ClearMessage -> overlay.update { it.copy(message = null) }
+            SyncTextAction.ImportFailed -> overlay.update {
+                it.copy(message = "无法导入字幕，请确认文件可读且格式为 SRT、VTT、ASS 或 LRC。")
+            }
             is SyncTextAction.DiscoverTranslationModels ->
                 discoverTranslationModels(
                     protocol = action.protocol,
@@ -364,14 +368,15 @@ class SyncTextUiController(
             is SyncTextAction.TranslateForContent -> runAction(
                 taskLaunch = SyncTextLaunchUiState(action.contentId, SyncTextLaunchKind.Translation),
             ) {
-                val target = repository.config.value?.targetLanguage?.let(LanguageTags::normalizeOrNull)
-                if (target == null) {
-                    "源语言与目标语言相同，无需翻译"
+                val config = repository.config.value
+                val target = config?.targetLanguage?.let(LanguageTags::normalizeOrNull)
+                if (target == null || config.translationModel.isNullOrBlank() || config.translationCredentialId.isNullOrBlank()) {
+                    "请先在配置页填写翻译模型、密钥和目标语言"
                 } else {
-                    repository.submitTranslationFromSlot(
-                        slotId = action.sourceSlotId,
+                    repository.submitTranslationFromTrack(
+                        contentId = action.contentId,
+                        trackId = action.trackId,
                         targetLanguage = target,
-                        activationTrackId = action.activationTrackId,
                     )
                     null
                 }

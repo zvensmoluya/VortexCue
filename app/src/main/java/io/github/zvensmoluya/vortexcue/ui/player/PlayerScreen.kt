@@ -437,8 +437,11 @@ private fun NormalPlayer(
     val context = subtitleContext(primaryTimeline, cuePositionMs, currentCue)
     var queueVisible by rememberSaveable { mutableStateOf(false) }
     val canTranslate =
-        generatedText?.targetTimeline == null &&
-            generatedText?.completeness == GeneratedResultCompleteness.Final
+        if (generatedText == null) {
+            session.subtitle != null
+        } else {
+            generatedText.targetTimeline == null && generatedText.completeness == GeneratedResultCompleteness.Final
+        }
 
     Column(
         modifier =

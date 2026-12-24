@@ -295,6 +295,12 @@ internal fun VortexCueApp(
         }
     }
 
+    fun translatePrimaryTrack() {
+        val contentId = currentContentId ?: return
+        val track = selectedPrimaryTrack ?: return
+        dispatchSyncTextAction(SyncTextAction.TranslateForContent(contentId, track.stableId))
+    }
+
     fun startPlayback() {
         requestNotificationPermission()
         player.prepare()
@@ -469,7 +475,7 @@ internal fun VortexCueApp(
                                     mimeType = contentResolver.safeMimeType(uri),
                                 ),
                         )
-                    }
+                    }.onFailure { dispatchSyncTextAction(SyncTextAction.ImportFailed) }
                 }
             }
         }
@@ -774,11 +780,13 @@ internal fun VortexCueApp(
                                     currentDetails?.discoveredTextCandidates
                                         ?.firstOrNull { it.candidateId == trackId }
                                 if (candidate != null) {
-                                    container.textImportCoordinator.importCandidate(
-                                        candidateId = candidate.candidateId,
-                                        slot = slot,
-                                        selectionMode = TextSelectionMode.Manual,
-                                    )
+                                    runCatchingSuspend {
+                                        textImportCoordinator.importCandidate(
+                                            candidateId = candidate.candidateId,
+                                            slot = slot,
+                                            selectionMode = TextSelectionMode.Manual,
+                                        )
+                                    }.onFailure { dispatchSyncTextAction(SyncTextAction.ImportFailed) }
                                 } else {
                                     repository.selectManualTextTrack(id, slot, trackId)
                                 }
@@ -811,32 +819,8 @@ internal fun VortexCueApp(
                             dispatchSyncTextAction(SyncTextAction.OpenGeneration(details))
                         }
                     },
-                    onTranslateSyncText = {
-                        val id = currentContentId
-                        val slotId = generatedSlotId
-                        if (id != null && slotId != null) {
-                            dispatchSyncTextAction(
-                                SyncTextAction.TranslateForContent(
-                                    contentId = id,
-                                    sourceSlotId = slotId,
-                                    activationTrackId = selectedPrimaryTrack.stableId,
-                                ),
-                            )
-                        }
-                    },
-                    onRegenerateTranslation = {
-                        val id = currentContentId
-                        val slotId = generatedSlotId
-                        if (id != null && slotId != null) {
-                            dispatchSyncTextAction(
-                                SyncTextAction.TranslateForContent(
-                                    contentId = id,
-                                    sourceSlotId = slotId,
-                                    activationTrackId = selectedPrimaryTrack.stableId,
-                                ),
-                            )
-                        }
-                    },
+                    onTranslateSyncText = ::translatePrimaryTrack,
+                    onRegenerateTranslation = ::translatePrimaryTrack,
                     onRegenerateFromAudio = {
                         currentDetails?.let { details ->
                             dispatchSyncTextAction(

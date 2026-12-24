@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.media3.common.Player
@@ -21,6 +22,7 @@ import io.github.zvensmoluya.vortexcue.subtitle.SubtitleTimeline
 import io.github.zvensmoluya.vortexcue.synctext.GeneratedResultCompleteness
 import io.github.zvensmoluya.vortexcue.synctext.TextPresentationMode
 import io.github.zvensmoluya.vortexcue.ui.theme.VortexCueTheme
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -53,6 +55,7 @@ class PlayerSubtitleComposeTest {
         ),
     )
     private var embeddedCueTrackId by mutableStateOf<String?>(null)
+    private var translationRequested = false
 
     @Test
     fun generatedSourceAndIndependentSubtitleFollowTheOffsetInNormalAndGlow() {
@@ -75,6 +78,7 @@ class PlayerSubtitleComposeTest {
         session = session.copy(generatedText = translation)
         showPlayer()
         compose.onNodeWithText("译文").assertIsDisplayed()
+        compose.onNodeWithContentDescription("翻译同步文字").assertDoesNotExist()
         compose.onNodeWithText("原文").assertDoesNotExist()
         compose.onNodeWithText("外挂文字").assertDoesNotExist()
 
@@ -97,6 +101,8 @@ class PlayerSubtitleComposeTest {
         showPlayer()
         compose.onNodeWithText("原文").assertIsDisplayed()
         compose.onNodeWithText("外挂文字").assertIsDisplayed()
+        compose.onNodeWithContentDescription("翻译同步文字").performClick()
+        compose.runOnIdle { assertTrue(translationRequested) }
     }
 
     @Test
@@ -162,7 +168,7 @@ class PlayerSubtitleComposeTest {
                     syncTextTask = null,
                     syncTextLaunch = null,
                     onGenerateSyncText = {},
-                    onTranslateSyncText = {},
+                    onTranslateSyncText = { translationRequested = true },
                     onRegenerateTranslation = {},
                     onRegenerateFromAudio = {},
                     onCancelSyncText = {},
