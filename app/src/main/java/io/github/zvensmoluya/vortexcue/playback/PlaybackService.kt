@@ -78,16 +78,18 @@ class PlaybackService : MediaSessionService() {
                 ) {
                     return
                 }
-                val expectedRevision = runtimeQueueRevision
                 serviceScope.launch {
                     queueMutex.withLock {
                         val player = playbackPlayer ?: return@withLock
+                        // A track can advance while a queue edit is committing. Persist the
+                        // surviving transition against the revision that now owns the player.
+                        if (player.currentMediaItem?.mediaId != mediaItem?.mediaId) return@withLock
                         val projection =
                             playbackRepository.setCurrent(
                                 contentId = mediaItem?.mediaId?.takeIf(String::isNotBlank),
                                 positionMs = player.currentPosition,
                                 durationMs = player.duration.validDuration(),
-                                expectedRevision = expectedRevision,
+                                expectedRevision = runtimeQueueRevision,
                             ) ?: return@withLock
                         runtimeQueueRevision = projection.queueRevision
                         mediaItem?.mediaId
@@ -248,29 +250,15 @@ class PlaybackService : MediaSessionService() {
     private fun applyProjection(
         projection: PlaybackRecoveryProjection,
         explicitlyCleared: Boolean,
+        keepCurrent: Boolean = false,
+        move: Pair<Int, Int>? = null,
     ) {
         val player = playbackPlayer ?: return
-        val shouldPrepare = player.playbackState != Player.STATE_IDLE
         val shouldPlay = player.playWhenReady
         val previousCurrentId = player.currentMediaItem?.mediaId
         suppressPersistence = true
         try {
-            player.playbackParameters = PlaybackParameters(projection.playbackSpeed)
-            player.shuffleModeEnabled = projection.shuffleEnabled
-            player.repeatMode = projection.repeatMode
-            if (projection.queue.isEmpty()) {
-                player.clearMediaItems()
-            } else {
-                player.setMediaItems(
-                    projection.queue.map { it.toMediaItem() },
-                    projection.currentIndex.coerceIn(0, projection.queue.lastIndex),
-                    projection.positionMs,
-                )
-                if (shouldPrepare) {
-                    player.prepare()
-                    player.playWhenReady = shouldPlay
-                }
-            }
+            player.applyPlaybackQueue(projection, keepCurrent, move)
             runtimeQueueRevision = projection.queueRevision
             materializationState =
                 if (explicitlyCleared) {
@@ -278,7 +266,7 @@ class PlaybackService : MediaSessionService() {
                 } else {
                     PlayerMaterializationState.Materialized
                 }
-            val currentId = projection.currentItem?.contentId
+            val currentId = player.currentMediaItem?.mediaId
             if (shouldPlay && currentId != null && currentId != previousCurrentId) {
                 serviceScope.launch { runCatching { contentRepository.recordOpened(currentId) } }
             }
@@ -475,7 +463,7 @@ class PlaybackService : MediaSessionService() {
                                 playbackRepository.append(
                                     args.getStringArrayList(PlaybackCommands.ContentIds).orEmpty(),
                                 )
-                            applyProjection(projection, explicitlyCleared = false)
+                            applyProjection(projection, explicitlyCleared = false, keepCurrent = true)
                             queueResult(projection)
                         }
                         PlaybackCommands.Remove.customAction -> {
@@ -483,7 +471,7 @@ class PlaybackService : MediaSessionService() {
                             val contentId = args.getString(PlaybackCommands.ContentId)
                                 ?: return@withLock SessionResult(SessionError.ERROR_BAD_VALUE)
                             val projection = playbackRepository.remove(contentId)
-                            applyProjection(projection, explicitlyCleared = projection.queue.isEmpty())
+                            applyProjection(projection, explicitlyCleared = projection.queue.isEmpty(), keepCurrent = true)
                             queueResult(projection)
                         }
                         PlaybackCommands.RemoveWork.customAction -> {
@@ -491,17 +479,20 @@ class PlaybackService : MediaSessionService() {
                             val workId = args.getString(PlaybackCommands.WorkId)
                                 ?: return@withLock SessionResult(SessionError.ERROR_BAD_VALUE)
                             val projection = playbackRepository.removeWork(workId)
-                            applyProjection(projection, explicitlyCleared = projection.queue.isEmpty())
+                            applyProjection(projection, explicitlyCleared = projection.queue.isEmpty(), keepCurrent = true)
                             queueResult(projection)
                         }
                         PlaybackCommands.Move.customAction -> {
                             ensureMaterializedInside()
-                            val projection =
-                                playbackRepository.move(
-                                    args.getInt(PlaybackCommands.FromIndex, -1),
-                                    args.getInt(PlaybackCommands.ToIndex, -1),
-                                )
-                            applyProjection(projection, explicitlyCleared = false)
+                            val fromIndex = args.getInt(PlaybackCommands.FromIndex, -1)
+                            val toIndex = args.getInt(PlaybackCommands.ToIndex, -1)
+                            val projection = playbackRepository.move(fromIndex, toIndex)
+                            applyProjection(
+                                projection,
+                                explicitlyCleared = false,
+                                keepCurrent = true,
+                                move = fromIndex to toIndex,
+                            )
                             queueResult(projection)
                         }
                         PlaybackCommands.Clear.customAction -> {

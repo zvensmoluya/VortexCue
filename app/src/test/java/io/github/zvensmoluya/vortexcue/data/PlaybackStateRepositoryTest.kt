@@ -1,6 +1,9 @@
 package io.github.zvensmoluya.vortexcue.data
 
 import android.app.Application
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.room3.Room
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import io.github.zvensmoluya.vortexcue.data.db.ActiveMediaLocatorEntity
@@ -11,6 +14,7 @@ import io.github.zvensmoluya.vortexcue.data.db.CurrentDraftEntity
 import io.github.zvensmoluya.vortexcue.data.db.MediaLocatorEntity
 import io.github.zvensmoluya.vortexcue.data.db.VortexDatabase
 import io.github.zvensmoluya.vortexcue.data.db.VortexDatabase_Impl
+import io.github.zvensmoluya.vortexcue.playback.applyPlaybackQueue
 import io.github.zvensmoluya.vortexcue.playback.toMediaItem
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
@@ -20,10 +24,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -183,6 +189,81 @@ class PlaybackStateRepositoryTest {
 
         assertEquals("one", item.mediaId)
         assertEquals("content://media/one", item.localConfiguration?.uri.toString())
+    }
+
+    @Test
+    fun queueEditsKeepTheLivePlayerPositionAndSourceBetweenRecoverySamples() = runBlocking {
+        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication()).build()
+        try {
+            val initial = repository.replaceEntries(
+                listOf(
+                    QueueContentRef("one", originWorkId = "work"),
+                    QueueContentRef("two", originPlaylistEntryId = "entry"),
+                    QueueContentRef("three", originWorkId = "work"),
+                ),
+                currentIndex = 1,
+                positionMs = 100L,
+            )
+            player.applyPlaybackQueue(initial)
+            player.seekTo(800L)
+            player.playWhenReady = true
+            var transitions = 0
+            player.addListener(
+                object : Player.Listener {
+                    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        transitions++
+                    }
+                },
+            )
+            fun verifyEdit(projection: PlaybackRecoveryProjection, move: Pair<Int, Int>? = null) {
+                assertEquals(100L, projection.positionMs)
+                player.applyPlaybackQueue(projection, keepCurrent = true, move = move)
+                assertEquals(
+                    projection.queue.map { it.contentId },
+                    List(player.mediaItemCount) { player.getMediaItemAt(it).mediaId },
+                )
+                assertEquals(projection.currentIndex, player.currentMediaItemIndex)
+                assertEquals("two", player.currentMediaItem?.mediaId)
+                assertEquals(800L, player.currentPosition)
+                assertTrue(player.playWhenReady)
+                assertEquals(0, transitions)
+            }
+
+            verifyEdit(repository.append(listOf("four")))
+            verifyEdit(repository.append(listOf("two")))
+            verifyEdit(repository.move(1, 3), move = 1 to 3)
+            verifyEdit(repository.move(3, 1), move = 3 to 1)
+            verifyEdit(repository.removeWork("work"))
+            verifyEdit(repository.remove("four"))
+            verifyEdit(repository.remove("four"))
+            player.applyPlaybackQueue(repository.remove("two"), keepCurrent = true)
+            assertEquals(0, player.mediaItemCount)
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun editingKeepsALiveTransitionButReplacementAndRemovalUseRequestedPositions() = runBlocking {
+        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication()).build()
+        try {
+            player.applyPlaybackQueue(repository.replace(listOf("one", "two"), positionMs = 100L))
+            assertEquals(100L, player.currentPosition)
+            // The transition listener is waiting for the queue edit to finish.
+            player.seekTo(1, 700L)
+            player.applyPlaybackQueue(repository.append(listOf("three")), keepCurrent = true)
+            assertEquals("two", player.currentMediaItem?.mediaId)
+            assertEquals(700L, player.currentPosition)
+
+            player.applyPlaybackQueue(repository.replace(listOf("two", "three"), positionMs = 300L))
+            assertEquals(300L, player.currentPosition)
+            player.applyPlaybackQueue(repository.remove("two"), keepCurrent = true)
+            assertEquals("three", player.currentMediaItem?.mediaId)
+            assertEquals(0L, player.currentPosition)
+            assertFalse(player.playWhenReady)
+        } finally {
+            player.release()
+        }
     }
 
     private suspend fun seedContent(contentId: String) {
