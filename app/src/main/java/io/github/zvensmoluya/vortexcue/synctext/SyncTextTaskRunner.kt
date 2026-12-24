@@ -49,6 +49,8 @@ interface SyncTextNetworkState {
         if (permits(allowMetered)) null else GenerationNetworkWaitReason.Unavailable
 }
 
+internal class GenerationNetworkWaitException(val reason: GenerationNetworkWaitReason) : Exception()
+
 class AndroidSyncTextNetworkState(context: Context) : SyncTextNetworkState {
     private val connectivity = context.applicationContext.getSystemService(ConnectivityManager::class.java)
 
@@ -159,11 +161,7 @@ class SyncTextTaskRunner(
                 kind == GenerationTaskKind.TranslationDerivation ||
                     snapshot.sourceTrackId == null ||
                     snapshot.targetLanguage != null
-            val networkWaitReason = networkState.waitReason(task.meteredNetworkAllowed)
-            if (requiresNetwork && networkWaitReason != null) {
-                repository.markWaitingForNetwork(task.taskId, networkWaitReason)
-                return
-            }
+            if (requiresNetwork) ensureNetworkAllowed(task)
             repository.markWaitingForNetwork(task.taskId, null)
             ensureRunnable(task.taskId)
             val attempt = requireNotNull(repository.currentAttempt(task.taskId))
@@ -228,6 +226,8 @@ class SyncTextTaskRunner(
             val targetLanguage = requireNotNull(snapshot.targetLanguage) { "Translation target language is missing" }
             ensureRunnable(task.taskId)
             translateAndPublish(task, snapshot, requireNotNull(repository.currentAttempt(task.taskId)), source, targetLanguage)
+        } catch (waiting: GenerationNetworkWaitException) {
+            repository.markWaitingForNetwork(task.taskId, waiting.reason)
         } catch (paused: TaskDeferredException) {
             Unit
         } catch (deferred: TaskPublicationDeferredException) {
@@ -296,6 +296,11 @@ class SyncTextTaskRunner(
         }
     }
 
+    private fun ensureNetworkAllowed(task: GenerationTaskEntity) {
+        val reason = networkState.waitReason(task.meteredNetworkAllowed) ?: return
+        throw GenerationNetworkWaitException(reason)
+    }
+
     private suspend fun deferForUnavailableNetwork(
         taskId: String,
         category: GenerationErrorCategory,
@@ -356,6 +361,7 @@ class SyncTextTaskRunner(
                 }
             } catch (error: SourceTextUnavailableException) {
                 if (!snapshot.allowAsrFallback || !error.safeToFallback) throw error
+                ensureNetworkAllowed(task)
                 prepareAsrSource(
                     task,
                     snapshot,
@@ -482,6 +488,7 @@ class SyncTextTaskRunner(
                             reasoningLevel = policy.reasoningLevel,
                             openRouterRouting = attempt.openRouterRouting(),
                             userAgent = attempt.translationUserAgent,
+                            checkNetwork = { ensureNetworkAllowed(task) },
                         )
                     val response =
                         requestSourcePreparationWithReasoningFallback(
@@ -540,7 +547,12 @@ class SyncTextTaskRunner(
                     )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (waiting: GenerationNetworkWaitException) {
+                    throw waiting
                 } catch (error: Throwable) {
+                    if (error is TranslationProtocolException && error.category == GenerationErrorCategory.TemporaryNetwork) {
+                        ensureNetworkAllowed(task)
+                    }
                     failure = error
                     null
                 }
@@ -852,6 +864,7 @@ class SyncTextTaskRunner(
                 val startedAtMs = nowMs()
                 val startedElapsedMs = elapsedRealtimeMs()
                 try {
+                    ensureNetworkAllowed(task)
                     val result =
                         asr.transcribe(
                             AsrRequest(
@@ -861,6 +874,7 @@ class SyncTextTaskRunner(
                                 wavFile = wav,
                                 window = plan,
                                 sourceLanguage = snapshot.sourceLanguage,
+                                checkNetwork = { ensureNetworkAllowed(task) },
                             ),
                         )
                     recordAsrAttempt(
@@ -942,11 +956,7 @@ class SyncTextTaskRunner(
                         durationMs = (elapsedRealtimeMs() - startedElapsedMs).coerceAtLeast(0L),
                     )
                     if (!error.retryable || index == MaxAsrAttempts - 1) break
-                    val waitReason = networkState.waitReason(repository.meteredNetworkAllowed(task.taskId))
-                    if (waitReason != null) {
-                        repository.markWaitingForNetwork(task.taskId, waitReason)
-                        throw TaskDeferredException()
-                    }
+                    ensureNetworkAllowed(task)
                     runtimeStatus.updateWorkUnit(
                         taskId = task.taskId,
                         phase = GenerationRuntimePhase.RetryingAsr,
@@ -1209,6 +1219,7 @@ class SyncTextTaskRunner(
                             reasoningLevel = reasoningLevel,
                             openRouterRouting = attempt.openRouterRouting(),
                             userAgent = attempt.translationUserAgent,
+                            checkNetwork = { ensureNetworkAllowed(task) },
                         ),
                     onAttempt = { networkAttempt ->
                         recordTranslationAttempt(

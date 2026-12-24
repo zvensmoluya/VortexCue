@@ -27,6 +27,7 @@ data class AsrRequest(
     val window: AsrWindowPlan,
     val sourceLanguage: String? = null,
     val endpoint: String = OpenRouterAsrEngine.OpenRouterTranscriptionUrl,
+    val checkNetwork: () -> Unit = {},
 )
 
 data class AsrWindowResult(
@@ -89,7 +90,7 @@ class OpenRouterAsrEngine internal constructor(
                     .build()
             val exchange =
                 try {
-                    executor.execute(httpRequest)
+                    executor.execute(httpRequest, request.checkNetwork)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: TranslationProtocolException) {

@@ -922,8 +922,7 @@ class SyncTextTaskRunnerRecoveryTest {
         assertEquals(178_000L, published.cues.single().endMs)
     }
 
-    @Test
-    fun `runner continues from audio recognition into translation in one task`() = runBlocking {
+    private suspend fun submitCombinedTask(): GenerationTaskSummary {
         insertAudioContent(durationMs = 100_000L)
         repository.saveCredential("asr-combined", "ASR", CredentialPurpose.Asr, "asr-secret")
         repository.saveCredential(
@@ -944,17 +943,21 @@ class SyncTextTaskRunnerRecoveryTest {
                 defaultTargetLanguage = "zh-CN",
                 isDefault = true,
             )
-        val task =
-            repository.submit(
-                GenerationRequest(
-                    contentId = RunnerContentId,
-                    input = GenerationInput.AudioTrack("audio:0"),
-                    output = GenerationOutput.Translated("zh", TextPresentationMode.TargetOnly),
-                    schemeId = scheme.schemeId,
-                    mediaLocatorId = RunnerLocatorId,
-                ),
-            )
-        val adapter = SuccessfulTranslationAdapter()
+        return repository.submit(
+            GenerationRequest(
+                contentId = RunnerContentId,
+                input = GenerationInput.AudioTrack("audio:0"),
+                output = GenerationOutput.Translated("zh", TextPresentationMode.TargetOnly),
+                schemeId = scheme.schemeId,
+                mediaLocatorId = RunnerLocatorId,
+            ),
+        )
+    }
+
+    @Test
+    fun `runner continues from audio recognition into translation in one task`() = runBlocking {
+        val task = submitCombinedTask()
+        val adapter = TestTranslationAdapter()
 
         assertTrue(runner(RecoveringAsrEngine(), translationAdapter = adapter).runUntilIdle())
 
@@ -1096,9 +1099,10 @@ class SyncTextTaskRunnerRecoveryTest {
         assertEquals(1, engine.calls(0))
     }
 
-    @Test
-    fun `metered task waits without retrying and resumes after explicit permission`() = runBlocking {
-        insertAudioContent(durationMs = 100_000L)
+    private suspend fun submitSourceTask(
+        input: GenerationInput = GenerationInput.AudioTrack("audio:0"),
+        allowAsrFallback: Boolean = false,
+    ): GenerationTaskSummary {
         repository.saveCredential("asr-metered", "ASR", CredentialPurpose.Asr, "secret")
         val scheme =
             repository.createScheme(
@@ -1107,17 +1111,23 @@ class SyncTextTaskRunnerRecoveryTest {
                 asrCredentialId = "asr-metered",
                 isDefault = true,
             )
-        val task =
-            repository.submit(
-                GenerationRequest(
-                    contentId = RunnerContentId,
-                    input = GenerationInput.AudioTrack("audio:0"),
-                    output = GenerationOutput.SourceOnly,
-                    schemeId = scheme.schemeId,
-                ),
-            )
+        return repository.submit(
+            GenerationRequest(
+                contentId = RunnerContentId,
+                input = input,
+                output = GenerationOutput.SourceOnly,
+                schemeId = scheme.schemeId,
+                allowAsrFallback = allowAsrFallback,
+            ),
+        )
+    }
+
+    @Test
+    fun `metered task waits without retrying and resumes after explicit permission`() = runBlocking {
+        insertAudioContent(durationMs = 100_000L)
+        val task = submitSourceTask()
         val engine = RecoveringAsrEngine()
-        val networkState = MeteredNetworkState()
+        val networkState = MutableNetworkState(metered = true)
         val runner = runner(engine, networkState)
 
         assertTrue(runner.runUntilIdle())
@@ -1139,6 +1149,140 @@ class SyncTextTaskRunnerRecoveryTest {
         assertEquals(1, request.retryOrdinal)
         assertTrue(requireNotNull(request.finishedAtMs) > request.startedAtMs)
         assertTrue(requireNotNull(request.durationMs) >= 0L)
+    }
+
+    @Test
+    fun `embedded text is tried locally but ASR fallback waits for metered permission`() = runBlocking {
+        insertAudioContent(durationMs = 100_000L)
+        database.contentDao().upsertTextTrack(
+            TimedTextTrackEntity(
+                trackId = "embedded",
+                contentId = RunnerContentId,
+                origin = "Embedded",
+                locatorIdentity = "embedded:text:0",
+                revisionId = null,
+                embeddedTrackId = "text:0",
+                displayName = "English",
+                mimeType = "text/vtt",
+                format = "vtt",
+                language = "en",
+                label = "English",
+                matchBasis = "EmbeddedMetadata",
+                readiness = "Ready",
+                failureMessage = null,
+            ),
+        )
+        val task = submitSourceTask(GenerationInput.EmbeddedTrack("embedded", "text:0"), allowAsrFallback = true)
+        val engine = RecoveringAsrEngine()
+        var attemptedLocalText = false
+        val runner =
+            runner(
+                engine,
+                MutableNetworkState(metered = true),
+                onMaterialize = {
+                    attemptedLocalText = true
+                    throw SourceTextUnavailableException(safeToFallback = true, message = "unsupported text")
+                },
+            )
+
+        assertTrue(runner.runUntilIdle())
+        assertTrue(attemptedLocalText)
+        val waiting = requireNotNull(database.syncTextDao().task(task.taskId))
+        assertEquals(GenerationNetworkWaitReason.MeteredPermissionRequired.name, waiting.networkWaitReason)
+        assertTrue(database.syncTextDao().asrWindows(waiting.currentAttemptId).isEmpty())
+        assertEquals(0, engine.calls(0))
+
+        repository.allowMeteredNetworkForContent(RunnerContentId)
+        assertTrue(runner.runUntilIdle())
+        assertEquals(GenerationTaskState.Completed.name, database.syncTextDao().task(task.taskId)?.state)
+        assertEquals(1, engine.calls(0))
+    }
+
+    @Test
+    fun `switching to metered during extraction prevents uploading the first window`() = runBlocking {
+        insertAudioContent(durationMs = 100_000L)
+        val task = submitSourceTask()
+        val network = MutableNetworkState()
+        val engine = RecoveringAsrEngine()
+        val runner = runner(engine, network, onExtract = { network.metered = true })
+
+        assertTrue(runner.runUntilIdle())
+        val waiting = requireNotNull(database.syncTextDao().task(task.taskId))
+        assertEquals(GenerationNetworkWaitReason.MeteredPermissionRequired.name, waiting.networkWaitReason)
+        assertTrue(database.syncTextDao().requestAttempts(waiting.currentAttemptId).isEmpty())
+        assertEquals(0, engine.calls(0))
+
+        repository.allowMeteredNetworkForContent(RunnerContentId)
+        assertTrue(runner.runUntilIdle())
+        assertEquals(GenerationTaskState.Completed.name, database.syncTextDao().task(task.taskId)?.state)
+        assertEquals(1, engine.calls(0))
+    }
+
+    @Test
+    fun `preparation compatibility retry waits without degrading or repeating ASR`() = runBlocking {
+        val task = submitCombinedTask()
+        val network = MutableNetworkState()
+        val engine = RecoveringAsrEngine()
+        val adapter =
+            TestTranslationAdapter { call ->
+                if (call == 1) {
+                    network.metered = true
+                    throw TranslationProtocolException(
+                        category = GenerationErrorCategory.ModelOrProtocol,
+                        retryable = false,
+                        capacityExceeded = false,
+                        httpStatus = 400,
+                        message = "unsupported reasoning",
+                    )
+                }
+            }
+        val runner = runner(engine, network, adapter)
+
+        assertTrue(runner.runUntilIdle())
+        val waiting = requireNotNull(database.syncTextDao().task(task.taskId))
+        assertEquals(GenerationNetworkWaitReason.MeteredPermissionRequired.name, waiting.networkWaitReason)
+        assertNull(database.syncTextDao().sourcePreparation(waiting.currentAttemptId)?.outputArtifactId)
+        assertEquals(1, adapter.calls.get())
+
+        network.metered = false
+        repository.wakeEligibleNetworkTasks(network)
+        assertTrue(runner.runUntilIdle())
+        assertEquals(GenerationTaskState.Completed.name, database.syncTextDao().task(task.taskId)?.state)
+        assertEquals(1, engine.calls(0))
+        assertEquals(3, adapter.calls.get())
+    }
+
+    @Test
+    fun `streaming translation checks metering again on retry and reuses preparation on resume`() = runBlocking {
+        val task = submitCombinedTask()
+        val network = MutableNetworkState()
+        val engine = RecoveringAsrEngine()
+        val adapter =
+            TestTranslationAdapter { call ->
+                if (call == 2) {
+                    network.metered = true
+                    throw TranslationProtocolException(
+                        category = GenerationErrorCategory.TemporaryNetwork,
+                        retryable = true,
+                        capacityExceeded = false,
+                        retryAfterMs = 0L,
+                        message = "network changed",
+                    )
+                }
+            }
+        val runner = runner(engine, network, adapter, streamResponses = true)
+
+        assertTrue(runner.runUntilIdle())
+        val waiting = requireNotNull(database.syncTextDao().task(task.taskId))
+        assertEquals(GenerationNetworkWaitReason.MeteredPermissionRequired.name, waiting.networkWaitReason)
+        assertEquals(2, adapter.calls.get())
+
+        network.metered = false
+        repository.wakeEligibleNetworkTasks(network)
+        assertTrue(runner.runUntilIdle())
+        assertEquals(GenerationTaskState.Completed.name, database.syncTextDao().task(task.taskId)?.state)
+        assertEquals(1, engine.calls(0))
+        assertEquals(3, adapter.calls.get())
     }
 
     @Test
@@ -1183,6 +1327,9 @@ class SyncTextTaskRunnerRecoveryTest {
         engine: AsrEngine,
         networkState: SyncTextNetworkState = AlwaysAvailableNetworkState,
         translationAdapter: TranslationProtocolAdapter? = null,
+        streamResponses: Boolean = false,
+        onMaterialize: () -> SourceTextMaterialization = { error("Source materializer should not be used") },
+        onExtract: () -> Unit = {},
     ) =
         SyncTextTaskRunner(
             database = database,
@@ -1200,7 +1347,7 @@ class SyncTextTaskRunnerRecoveryTest {
                     override suspend fun materialize(
                         contentId: String,
                         snapshot: io.github.zvensmoluya.vortexcue.data.db.GenerationTaskSnapshotEntity,
-                    ): SourceTextMaterialization = error("Source materializer should not be used")
+                    ): SourceTextMaterialization = onMaterialize()
                 },
             audio =
                 object : AudioWindowExtractor {
@@ -1212,6 +1359,7 @@ class SyncTextTaskRunnerRecoveryTest {
                         plan: AsrWindowPlan,
                         outputFile: File,
                     ): ExtractedAudioWindow {
+                        onExtract()
                         outputFile.writeBytes(byteArrayOf(1))
                         return ExtractedAudioWindow(
                             outputFile,
@@ -1225,7 +1373,7 @@ class SyncTextTaskRunnerRecoveryTest {
             translation =
                 TranslationNetworkGateway(
                     registry = TranslationAdapterRegistry(listOfNotNull(translationAdapter)),
-                    streamResponses = false,
+                    streamResponses = streamResponses,
                 ),
             networkState = networkState,
             nowMs = { runnerClock++ },
@@ -1281,18 +1429,18 @@ private object AlwaysAvailableNetworkState : SyncTextNetworkState {
     override fun permits(allowMetered: Boolean) = true
 }
 
-private class MeteredNetworkState : SyncTextNetworkState {
-    override fun permits(allowMetered: Boolean): Boolean = allowMetered
-
-    override fun waitReason(allowMetered: Boolean): GenerationNetworkWaitReason? =
-        if (allowMetered) null else GenerationNetworkWaitReason.MeteredPermissionRequired
-}
-
-private class MutableNetworkState : SyncTextNetworkState {
+private class MutableNetworkState(@Volatile var metered: Boolean = false) : SyncTextNetworkState {
     @Volatile
     var available: Boolean = true
 
-    override fun permits(allowMetered: Boolean): Boolean = available
+    override fun permits(allowMetered: Boolean): Boolean = waitReason(allowMetered) == null
+
+    override fun waitReason(allowMetered: Boolean): GenerationNetworkWaitReason? =
+        when {
+            !available -> GenerationNetworkWaitReason.Unavailable
+            metered && !allowMetered -> GenerationNetworkWaitReason.MeteredPermissionRequired
+            else -> null
+        }
 }
 
 private class NetworkDroppingAsrEngine(
@@ -1424,7 +1572,7 @@ private class BoundaryStitchAsrEngine : AsrEngine {
     }
 }
 
-private class SuccessfulTranslationAdapter : TranslationProtocolAdapter {
+private class TestTranslationAdapter(private val beforeResponse: (Int) -> Unit = {}) : TranslationProtocolAdapter {
     override val protocol = TranslationProtocol.Responses
     val calls = AtomicInteger(0)
     var preparationRequest: TranslationProviderRequest? = null
@@ -1433,7 +1581,7 @@ private class SuccessfulTranslationAdapter : TranslationProtocolAdapter {
         private set
 
     override suspend fun translate(request: TranslationProviderRequest): TranslationProviderResponse {
-        calls.incrementAndGet()
+        beforeResponse(calls.incrementAndGet())
         if (request.systemPrompt.contains("prepare ASR source subtitles")) {
             preparationRequest = request
             val text =

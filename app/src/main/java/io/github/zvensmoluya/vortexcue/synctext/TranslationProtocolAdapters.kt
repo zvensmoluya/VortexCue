@@ -51,6 +51,7 @@ data class TranslationProviderRequest(
     val reasoningLevel: TranslationReasoningLevel? = TranslationReasoningLevel.Off,
     val openRouterRouting: OpenRouterRoutingPolicy = OpenRouterRoutingPolicy(),
     val userAgent: String? = null,
+    val checkNetwork: () -> Unit = {},
 )
 
 data class TranslationProviderResponse(
@@ -179,6 +180,7 @@ class TranslationNetworkGateway(
                 val permit = requestBudget.acquire()
                 attemptEpoch = permit.cooldownEpoch
                 val response = try {
+                    request.checkNetwork()
                     if (streamResponses) {
                         notifyStreamEvent(onStreamEvent, TranslationStreamEvent.AttemptStarted(index + 1))
                         awaitStreamingResponse(adapter, request, onStreamEvent)
@@ -391,23 +393,8 @@ class BoundedHttpExecutor(
     private val client: OkHttpClient,
     private val maxResponseBytes: Int = 8 * 1024 * 1024,
 ) {
-    suspend fun execute(initial: Request): HttpExchange {
-        var request = initial
-        repeat(MaxRedirects + 1) { redirectCount ->
-            val exchange = executeOnce(request)
-            if (exchange.status !in RedirectStatuses) return exchange
-            val location = exchange.headers["Location"]
-                ?: throw protocolFailure(exchange, "Redirect response omitted Location")
-            val next = request.url.resolve(location)
-                ?: throw protocolFailure(exchange, "Redirect Location is invalid")
-            if (!sameOrigin(request.url, next)) {
-                throw protocolFailure(exchange, "Cross-origin redirect was rejected")
-            }
-            if (redirectCount >= MaxRedirects) throw protocolFailure(exchange, "Too many redirects")
-            request = request.newBuilder().url(next).build()
-        }
-        error("Unreachable")
-    }
+    suspend fun execute(initial: Request, checkNetwork: () -> Unit = {}): HttpExchange =
+        executeWithRedirects(initial, checkNetwork, onLine = null)
 
     /**
      * Reads a response incrementally while preserving the same redirect, cancellation, and size
@@ -416,10 +403,19 @@ class BoundedHttpExecutor(
      */
     suspend fun executeStreaming(
         initial: Request,
+        checkNetwork: () -> Unit = {},
         onLine: (String) -> Unit,
+    ): HttpExchange = executeWithRedirects(initial, checkNetwork, onLine)
+
+    private suspend fun executeWithRedirects(
+        initial: Request,
+        checkNetwork: () -> Unit,
+        onLine: ((String) -> Unit)?,
     ): HttpExchange {
         var request = initial
         repeat(MaxRedirects + 1) { redirectCount ->
+            // A permit wait or redirect may outlive the network that allowed the original request.
+            checkNetwork()
             val exchange = executeOnce(request, onLine)
             if (exchange.status !in RedirectStatuses) return exchange
             val location = exchange.headers["Location"]
@@ -618,7 +614,7 @@ abstract class JsonTranslationProtocolAdapter(
                 .build()
         val exchange =
             try {
-                executor.execute(httpRequest)
+                executor.execute(httpRequest, request.checkNetwork)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: TranslationProtocolException) {
@@ -677,9 +673,11 @@ abstract class JsonTranslationProtocolAdapter(
         }
         val exchange =
             try {
-                executor.executeStreaming(httpRequest, reader::accept).also { reader.finish() }
+                executor.executeStreaming(httpRequest, request.checkNetwork, reader::accept).also { reader.finish() }
             } catch (error: CancellationException) {
                 throw error
+            } catch (waiting: GenerationNetworkWaitException) {
+                throw waiting
             } catch (error: TranslationProtocolException) {
                 throw error
             } catch (error: IOException) {

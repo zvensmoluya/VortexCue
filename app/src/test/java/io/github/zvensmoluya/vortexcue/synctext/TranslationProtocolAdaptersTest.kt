@@ -618,6 +618,29 @@ class TranslationProtocolAdaptersTest {
     }
 
     @Test
+    fun `streaming redirect rechecks network before resending the payload`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(MockResponse(code = 307, headers = headersOf("Location", "/redirected")))
+            server.enqueue(MockResponse(code = 500))
+            val adapter = ResponsesTranslationAdapter(BoundedHttpExecutor(testClient()))
+            val guardedRequest =
+                request(server.url("/").toString()).copy(
+                    checkNetwork = {
+                        if (server.requestCount > 0) {
+                            throw GenerationNetworkWaitException(GenerationNetworkWaitReason.MeteredPermissionRequired)
+                        }
+                    },
+                )
+
+            val failure = runCatching { adapter.translateStreaming(guardedRequest) }.exceptionOrNull()
+
+            assertTrue(failure is GenerationNetworkWaitException)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test
     fun `cross origin redirects are rejected before credentials can reach the second server`() = runBlocking {
         MockWebServer().use { first ->
             MockWebServer().use { second ->

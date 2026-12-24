@@ -46,7 +46,7 @@ class OpenAiAsrEngine(
                 .build()
         val exchange =
             try {
-                executor.execute(httpRequest)
+                executor.execute(httpRequest, request.checkNetwork)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: TranslationProtocolException) {
