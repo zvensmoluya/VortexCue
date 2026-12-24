@@ -520,7 +520,7 @@ internal fun WorkDetailPage(
     details: WorkDetails,
     onBack: () -> Unit,
     onPlayFromStart: () -> Unit,
-    onPlayPart: (Int) -> Unit,
+    onPlayPart: (String) -> Unit,
     onPartLongPress: (ContentSummary) -> Unit,
     onSelectEdition: (String) -> Unit,
     onRenameWork: () -> Unit,
@@ -586,11 +586,10 @@ internal fun WorkDetailPage(
             item(key = "work-section:$section") {
                 Text(section, color = AppPrimaryText, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 6.dp))
             }
-            itemsIndexed(parts, key = { _, part -> part.content.contentId }) { _, part ->
-                val includedIndex = details.includedParts.indexOfFirst { it.content.contentId == part.content.contentId }
+            items(parts, key = { it.content.contentId }) { part ->
                 WorkPartRow(
                     item = part.content,
-                    onClick = { if (includedIndex >= 0) onPlayPart(includedIndex) },
+                    onClick = { onPlayPart(part.content.contentId) },
                     onLongPress = { onPartLongPress(part.content) },
                 )
             }
@@ -619,7 +618,7 @@ internal fun MixedPlaylistDetail(
     entries: List<PlaylistEntrySummary>,
     onBack: () -> Unit,
     onPlayAll: () -> Unit,
-    onPlayEntry: (Int) -> Unit,
+    onPlayEntry: (String) -> Unit,
     onOpenWork: (String) -> Unit,
     onContentLongPress: (ContentSummary) -> Unit,
     onRemoveWork: (String) -> Unit,
@@ -645,13 +644,13 @@ internal fun MixedPlaylistDetail(
                 }
             }
         }
-        itemsIndexed(entries, key = { _, entry -> entry.entryId }) { index, entry ->
+        items(entries, key = { it.entryId }) { entry ->
             when (entry) {
                 is PlaylistEntrySummary.Content ->
                     ContentRow(
                         item = entry.content,
                         status = null,
-                        onClick = { onPlayEntry(index) },
+                        onClick = { onPlayEntry(entry.content.contentId) },
                         onLongPress = { onContentLongPress(entry.content) },
                     )
                 is PlaylistEntrySummary.Work ->

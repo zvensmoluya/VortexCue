@@ -54,6 +54,7 @@ import io.github.zvensmoluya.vortexcue.core.storage.persistReadPermission
 import io.github.zvensmoluya.vortexcue.data.ContentDetails
 import io.github.zvensmoluya.vortexcue.data.ContentDisposition
 import io.github.zvensmoluya.vortexcue.data.PlaybackRecoveryProjection
+import io.github.zvensmoluya.vortexcue.data.QueueContentRef
 import io.github.zvensmoluya.vortexcue.data.SettingsState
 import io.github.zvensmoluya.vortexcue.library.LibraryCoordinator
 import io.github.zvensmoluya.vortexcue.library.LibraryCoordinatorState
@@ -386,24 +387,20 @@ internal fun VortexCueApp(
         }
     }
 
-    suspend fun openContentNow(contentIds: List<String>, index: Int): Boolean {
-        if (contentIds.isEmpty() || index !in contentIds.indices) return false
-        val result = gateway.replace(contentIds, index, 0L)
+    suspend fun openContentNow(entries: List<QueueContentRef>, startContentId: String? = null): Boolean {
+        // Expansion may deduplicate a song that also appears inside a work.
+        val index = if (startContentId == null) 0 else entries.indexOfFirst { it.contentId == startContentId }
+        val selected = entries.getOrNull(index) ?: return false
+        val result = gateway.replaceEntries(entries, index)
         if (result.resultCode != SessionResult.RESULT_SUCCESS) return false
-        repository.recordOpened(contentIds[index])
         materialization = PlayerMaterializationState.Materialized
         playerSurface = PlayerSurface.Normal
         playerOriginTab = mainTab
         playerOriginPlaylistViewId = playlistViewId
         destination = AppDestination.Player
         startPlayback()
+        repository.recordOpened(selected.contentId)
         return true
-    }
-
-    fun openContent(contentIds: List<String>, index: Int) {
-        playerOriginTab = mainTab
-        playerOriginPlaylistViewId = playlistViewId
-        scope.launch { openContentNow(contentIds, index) }
     }
 
     fun openCurrentPlayer() {
@@ -457,7 +454,7 @@ internal fun VortexCueApp(
                         val contentId = repository.resolveOrCreate(replacement)
                         if (target.collectsIntoContent) repository.collect(contentId, importPlaylistId)
                         if (playImmediately) {
-                            check(openContentNow(listOf(contentId), 0)) { "内容已添加，但无法开始播放" }
+                            check(openContentNow(listOf(QueueContentRef(contentId)))) { "内容已添加，但无法开始播放" }
                         }
                         diagnostics.record(
                             SyncTextDiagnosticEventType.UiAction,
@@ -702,12 +699,15 @@ internal fun VortexCueApp(
                     folderPicker.launch(null)
                 },
                 onRemoveSource = coordinator::removeSource,
-                onPlaySingle = { id -> openContent(listOf(id), 0) },
-                onPlayPlaylist = { playlistId, contentIds, index ->
-                    playerOriginTab = mainTab
-                    playerOriginPlaylistViewId = playlistViewId
+                onPlaySingle = { id -> scope.launch { openContentNow(listOf(QueueContentRef(id))) } },
+                onPlayWork = { workId, startContentId ->
+                    scope.launch { openContentNow(repository.workQueue(workId), startContentId) }
+                },
+                onPlayPlaylist = { playlistId, startContentId ->
                     scope.launch {
-                        if (openContentNow(contentIds, index)) repository.markPlaylistPlayed(playlistId)
+                        if (openContentNow(repository.playlistQueue(playlistId), startContentId)) {
+                            repository.markPlaylistPlayed(playlistId)
+                        }
                     }
                 },
                 onQueueSelect = { index ->
@@ -796,11 +796,7 @@ internal fun VortexCueApp(
                             }
                         playerSurface = resolved
                     },
-                    onBackToLibrary = {
-                        mainTab = playerOriginTab
-                        playlistViewId = playerOriginPlaylistViewId
-                        destination = AppDestination.Main
-                    },
+                    onBackToLibrary = ::navigateBack,
                     onRelinkMedia = {
                         currentContentId?.let { id ->
                             relinkContentId = id
@@ -833,7 +829,12 @@ internal fun VortexCueApp(
                                 recovery.queue.getOrNull(index)?.contentId
                             }
                         contentId?.takeIf(String::isNotBlank)?.let { id ->
-                            scope.launch { gateway.remove(id) }
+                            scope.launch {
+                                if (gateway.remove(id) == PlayerMaterializationState.ExplicitlyCleared) {
+                                    materialization = PlayerMaterializationState.ExplicitlyCleared
+                                    if (destination == AppDestination.Player) navigateBack()
+                                }
+                            }
                         }
                     },
                     onSelectTextTrack = { slot, trackId ->

@@ -28,6 +28,7 @@ import io.github.zvensmoluya.vortexcue.data.ContentDisposition
 import io.github.zvensmoluya.vortexcue.data.ContentSummary
 import io.github.zvensmoluya.vortexcue.data.PlaybackItem
 import io.github.zvensmoluya.vortexcue.data.PlaybackRecoveryProjection
+import io.github.zvensmoluya.vortexcue.data.PlaylistEntrySummary
 import io.github.zvensmoluya.vortexcue.data.PlaylistSummary
 import io.github.zvensmoluya.vortexcue.data.WorkDetails
 import io.github.zvensmoluya.vortexcue.data.WorkPartSummary
@@ -277,6 +278,7 @@ class MainSurfaceComposeTest {
     @Test
     fun workDetailKeepsOnlyIdentityEditionsAndParts() {
         var selectedEdition: String? = null
+        var playedPart: String? = null
         val standard = summary("00_standard.wav", durationMs = 300_000L)
         val withoutSe = summary("00_without_se.wav", durationMs = 300_000L)
         val bonus = summary("bonus.wav", durationMs = 300_000L)
@@ -311,7 +313,7 @@ class MainSurfaceComposeTest {
                     details = details,
                     onBack = {},
                     onPlayFromStart = {},
-                    onPlayPart = {},
+                    onPlayPart = { playedPart = it },
                     onPartLongPress = {},
                     onSelectEdition = { selectedEdition = it },
                     onRenameWork = {},
@@ -327,6 +329,8 @@ class MainSurfaceComposeTest {
         compose.onNodeWithText("继续播放").assertDoesNotExist()
         compose.onNodeWithText("整部加入歌单").assertDoesNotExist()
         compose.onNodeWithText("选择段落").assertDoesNotExist()
+        compose.onNodeWithText("bonus").performClick()
+        compose.runOnIdle { assertEquals(bonus.contentId, playedPart) }
         compose.onNodeWithText("无 SE 版").performClick()
         compose.runOnIdle { assertEquals("without-se", selectedEdition) }
     }
@@ -334,32 +338,31 @@ class MainSurfaceComposeTest {
     @Test
     fun playlistDetailExposesPlayAllAndStartsFromSelectedItem() {
         var playAll = 0
-        var selectedIndex = -1
+        var selectedId: String? = null
         val content = listOf(summary("第一项.mp3"), summary("第二项.mp3"))
         compose.setContent {
             VortexCueTheme {
-                PlaylistDetail(
+                MixedPlaylistDetail(
                     title = "睡前",
-                    content = content,
-                    isAllContent = false,
-                    reorderMode = false,
-                    listState = rememberLazyListState(),
+                    entries = content.mapIndexed { index, item ->
+                        PlaylistEntrySummary.Content("entry-$index", index.toLong(), item)
+                    },
                     onBack = {},
                     onPlayAll = { playAll += 1 },
-                    onPlay = { selectedIndex = it },
-                    onLongPress = {},
-                    onReorderModeChanged = {},
-                    onMove = { _, _ -> },
+                    onPlayEntry = { selectedId = it },
+                    onOpenWork = {},
+                    onContentLongPress = {},
+                    onRemoveWork = {},
                     onAddContent = {},
                 )
             }
         }
 
-        compose.onNodeWithText("播放全部").performClick()
+        compose.onNodeWithContentDescription("播放全部").performClick()
         compose.onNodeWithText("第二项").performClick()
         compose.runOnIdle {
             assertEquals(1, playAll)
-            assertEquals(1, selectedIndex)
+            assertEquals(content[1].contentId, selectedId)
         }
     }
 

@@ -116,7 +116,6 @@ import io.github.zvensmoluya.vortexcue.data.ContentRepository
 import io.github.zvensmoluya.vortexcue.data.ContentSummary
 import io.github.zvensmoluya.vortexcue.data.PlaylistBatchResult
 import io.github.zvensmoluya.vortexcue.data.PlaylistSummary
-import io.github.zvensmoluya.vortexcue.data.PlaylistEntrySummary
 import io.github.zvensmoluya.vortexcue.data.WorkSummary
 import io.github.zvensmoluya.vortexcue.data.PlaybackRecoveryProjection
 import io.github.zvensmoluya.vortexcue.data.SourceSummary
@@ -178,7 +177,8 @@ internal fun MainTabScreen(
     onAddFolder: () -> Unit,
     onRemoveSource: (String) -> Unit,
     onPlaySingle: (String) -> Unit,
-    onPlayPlaylist: (String, List<String>, Int) -> Unit,
+    onPlayWork: (workId: String, startContentId: String?) -> Unit,
+    onPlayPlaylist: (playlistId: String, startContentId: String?) -> Unit,
     onQueueSelect: (Int) -> Unit,
     onOpenPlayer: () -> Unit,
     onPlayPause: () -> Unit,
@@ -189,7 +189,8 @@ internal fun MainTabScreen(
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
-    val playlists by repository.playlists.collectAsState(initial = emptyList())
+    val loadedPlaylists by repository.playlists.collectAsState(initial = null)
+    val playlists = loadedPlaylists.orEmpty()
     val recentPlaylists by repository.recentPlaylists.collectAsState(initial = emptyList())
     val works by repository.works.collectAsState(initial = emptyList())
     val allContent by repository.allContent.collectAsState(initial = emptyList())
@@ -236,9 +237,9 @@ internal fun MainTabScreen(
     val queueListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
     val settingsListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
 
-    LaunchedEffect(playlistViewId, playlists) {
+    LaunchedEffect(playlistViewId, loadedPlaylists) {
         if (
-            playlistViewId != null && playlistViewId != AllContentPlaylistId &&
+            loadedPlaylists != null && playlistViewId != null && playlistViewId != AllContentPlaylistId &&
             !playlistViewId.startsWith("work-") && playlists.none { it.playlistId == playlistViewId }
         ) {
             onPlaylistViewChanged(null)
@@ -393,12 +394,8 @@ internal fun MainTabScreen(
                             WorkDetailPage(
                                 details = details,
                                 onBack = { onPlaylistViewChanged(null) },
-                                onPlayFromStart = {
-                                    scope.launch { gateway.replaceEntries(repository.workQueue(details.summary.workId)) }
-                                },
-                                onPlayPart = { index ->
-                                    scope.launch { gateway.replaceEntries(repository.workQueue(details.summary.workId), index) }
-                                },
+                                onPlayFromStart = { onPlayWork(details.summary.workId, null) },
+                                onPlayPart = { onPlayWork(details.summary.workId, it) },
                                 onPartLongPress = { selectedItem = it },
                                 onSelectEdition = { editionKey ->
                                     scope.launch {
@@ -429,26 +426,8 @@ internal fun MainTabScreen(
                             title = playlist?.name ?: "歌单",
                             entries = detailEntries,
                             onBack = { onPlaylistViewChanged(null) },
-                            onPlayAll = {
-                                scope.launch {
-                                    val queue = repository.playlistQueue(playlistViewId)
-                                    if (queue.isNotEmpty()) {
-                                        gateway.replaceEntries(queue)
-                                        repository.markPlaylistPlayed(playlistViewId)
-                                    }
-                                }
-                            },
-                            onPlayEntry = { entryIndex ->
-                                scope.launch {
-                                    val selectedEntry = detailEntries.getOrNull(entryIndex)
-                                    val queue = repository.playlistQueue(playlistViewId)
-                                    val queueIndex = queue.indexOfFirst { it.originPlaylistEntryId == selectedEntry?.entryId }.coerceAtLeast(0)
-                                    if (queue.isNotEmpty()) {
-                                        gateway.replaceEntries(queue, queueIndex)
-                                        repository.markPlaylistPlayed(playlistViewId)
-                                    }
-                                }
-                            },
+                            onPlayAll = { onPlayPlaylist(playlistViewId, null) },
+                            onPlayEntry = { onPlayPlaylist(playlistViewId, it) },
                             onOpenWork = onPlaylistViewChanged,
                             onContentLongPress = { selectedItem = it },
                             onRemoveWork = { entryId ->
@@ -502,24 +481,11 @@ internal fun MainTabScreen(
                 task = syncTextUiState.tasks.firstOrNull { it.contentId == item.contentId },
                 onPlay = {
                     selectedItem = null
-                    val work = selectedWorkDetails
-                    if (work != null) {
-                        val index = work.includedParts.indexOfFirst { it.content.contentId == item.contentId }.coerceAtLeast(0)
-                        scope.launch { gateway.replaceEntries(repository.workQueue(work.summary.workId), index) }
-                        return@ItemActions
-                    }
-                    val currentPlaylistId = playlistViewId?.takeIf { it != AllContentPlaylistId && !it.startsWith("work-") }
-                    val entry = detailEntries.filterIsInstance<PlaylistEntrySummary.Content>()
-                        .firstOrNull { it.content.contentId == item.contentId }
-                    if (currentPlaylistId != null && entry != null) {
-                        scope.launch {
-                            val queue = repository.playlistQueue(currentPlaylistId)
-                            val index = queue.indexOfFirst { it.originPlaylistEntryId == entry.entryId }.coerceAtLeast(0)
-                            gateway.replaceEntries(queue, index)
-                            repository.markPlaylistPlayed(currentPlaylistId)
-                        }
-                    } else {
-                        onPlaySingle(item.contentId)
+                    when {
+                        selectedWorkId != null -> onPlayWork(selectedWorkId, item.contentId)
+                        playlistViewId != null && playlistViewId != AllContentPlaylistId ->
+                            onPlayPlaylist(playlistViewId, item.contentId)
+                        else -> onPlaySingle(item.contentId)
                     }
                 },
                 onAdd = {

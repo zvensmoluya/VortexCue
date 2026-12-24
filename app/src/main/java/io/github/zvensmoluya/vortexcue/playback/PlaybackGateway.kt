@@ -27,20 +27,6 @@ internal fun PlayerMaterializationState.ownsRuntimePlaybackState(): Boolean =
         this == PlayerMaterializationState.ExplicitlyCleared
 
 class PlaybackGateway(private val controller: MediaController) {
-    suspend fun replace(
-        contentIds: List<String>,
-        currentIndex: Int = 0,
-        positionMs: Long = 0L,
-    ): SessionResult =
-        send(
-            PlaybackCommands.Replace,
-            Bundle().apply {
-                putStringArrayList(PlaybackCommands.ContentIds, ArrayList(contentIds))
-                putInt(PlaybackCommands.CurrentIndex, currentIndex)
-                putLong(PlaybackCommands.PositionMs, positionMs)
-            },
-        )
-
     suspend fun replaceEntries(
         entries: List<QueueContentRef>,
         currentIndex: Int = 0,
@@ -68,11 +54,11 @@ class PlaybackGateway(private val controller: MediaController) {
             },
         )
 
-    suspend fun remove(contentId: String): SessionResult =
+    suspend fun remove(contentId: String): PlayerMaterializationState? =
         send(
             PlaybackCommands.Remove,
             Bundle().apply { putString(PlaybackCommands.ContentId, contentId) },
-        )
+        ).materializationStateOrNull()
 
     suspend fun removeWork(workId: String): SessionResult =
         send(
@@ -105,13 +91,14 @@ class PlaybackGateway(private val controller: MediaController) {
             },
         )
 
-    suspend fun materializationState(): PlayerMaterializationState {
-        val result = send(PlaybackCommands.GetMaterialization)
-        return runCatching {
-            PlayerMaterializationState.valueOf(
-                result.extras.getString(PlaybackCommands.Materialization).orEmpty(),
-            )
-        }.getOrDefault(PlayerMaterializationState.NotLoaded)
+    suspend fun materializationState(): PlayerMaterializationState =
+        send(PlaybackCommands.GetMaterialization).materializationStateOrNull()
+            ?: PlayerMaterializationState.NotLoaded
+
+    private fun SessionResult.materializationStateOrNull(): PlayerMaterializationState? {
+        if (resultCode != SessionResult.RESULT_SUCCESS) return null
+        val state = extras.getString(PlaybackCommands.Materialization)
+        return PlayerMaterializationState.entries.firstOrNull { it.name == state }
     }
 
     private suspend fun send(
