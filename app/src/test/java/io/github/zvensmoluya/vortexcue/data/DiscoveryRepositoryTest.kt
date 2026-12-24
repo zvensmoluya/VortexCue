@@ -87,6 +87,39 @@ class DiscoveryRepositoryTest {
     }
 
     @Test
+    fun incompleteScanPreservesMissingMediaAndSubtitleCandidatesUntilACompleteRefresh() = runBlocking {
+        val descriptor = systemDescriptor()
+        val previous = audio("old.mp3", "Old", "Music", 120_000L, 1L)
+        val other = audio("new.mp3", "New", "Music", 120_000L, 2L)
+        fun candidate(media: MediaSourceRef) = requireNotNull(
+            buildSidecarTextTrackCandidate(
+                media,
+                SubtitleSourceRef(
+                    Uri.parse("file:///Music/${media.displayName}.srt"),
+                    "${media.displayName}.srt",
+                    "application/x-subrip",
+                ),
+            ),
+        )
+        repository.applySuccessfulScan(descriptor, listOf(previous, other), listOf(candidate(previous)))
+        val previousId = requireNotNull(repository.contentIdFor(previous))
+        val otherId = requireNotNull(repository.contentIdFor(other))
+        repository.collect(previousId)
+        repository.collect(otherId)
+        val ids = repository.applyIncrementalScan(descriptor, listOf(other), listOf(candidate(other)), warning = "partial")
+        assertEquals(1L, database.contentDao().source(descriptor.sourceId)?.generation)
+        assertEquals("partial", database.contentDao().source(descriptor.sourceId)?.lastError)
+        assertEquals(ContentAvailability.Available, repository.summary(previousId)?.availability)
+        assertEquals(1, repository.details(previousId)?.discoveredTextCandidates?.size)
+        assertEquals(repository.details(otherId)?.discoveredTextCandidates?.single()?.candidateId, ids.single())
+
+        repository.applySuccessfulScan(descriptor, listOf(other), emptyList())
+        assertEquals(ContentAvailability.Unavailable, repository.summary(previousId)?.availability)
+        assertEquals(0, repository.details(previousId)?.discoveredTextCandidates?.size)
+        assertNull(database.contentDao().source(descriptor.sourceId)?.lastError)
+    }
+
+    @Test
     fun systemFormatVariantsShareOneWorkGroup() = runBlocking {
         repository.applySuccessfulScan(
             descriptor = systemDescriptor(),

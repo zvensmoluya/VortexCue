@@ -1073,71 +1073,26 @@ class ContentRepository(
         textCandidates: List<TimedTextTrackCandidate> = emptyList(),
         hasAccess: Boolean = true,
         warning: String? = null,
-    ) {
-        database.withWriteTransaction {
-            val previous = dao.source(descriptor.sourceId)
-            val timestamp = nowMs()
-            val generation = previous?.generation ?: 0L
-            dao.upsertSource(
-                SourceEntity(
-                    sourceId = descriptor.sourceId,
-                    kind = descriptor.kind.name,
-                    rootUri = descriptor.rootUri,
-                    displayName = descriptor.displayName,
-                    hasAccess = hasAccess,
-                    generation = generation,
-                    createdAtMs = previous?.createdAtMs ?: timestamp,
-                    lastIndexedAtMs = previous?.lastIndexedAtMs,
-                    lastError = warning,
-                    removedAtMs = null,
-                ),
-            )
-            val contentByUri = mutableMapOf<String, String>()
-            val mediaByUri = mutableMapOf<String, MediaSourceRef>()
-            media.asSequence()
-                .filter { it.kind == MediaKind.Audio }
-                .distinctBy { it.uri.toString() }
-                .forEach { item ->
-                val normalized = item.copy(sourceId = descriptor.sourceId)
-                mediaByUri[item.uri.toString()] = normalized
-                contentByUri[item.uri.toString()] =
-                    upsertMediaInside(
-                        normalized,
-                        ContentAvailability.Available,
-                        generation,
-                        sourceAlreadyEnsured = true,
-                    )
-            }
-            textCandidates.groupBy { it.mediaUriValue }.forEach { (uriValue, candidates) ->
-                val contentId = contentByUri[uriValue] ?: return@forEach
-                val targetContentIds =
-                    buildList {
-                        add(contentId)
-                        mediaByUri[uriValue]?.let { scanned ->
-                            addAll(equivalentActiveContentIdsInside(scanned, contentId))
-                        }
-                    }.distinct()
-                targetContentIds.forEach { targetContentId ->
-                    persistDiscoveredCandidatesInside(
-                        descriptor.sourceId,
-                        generation,
-                        targetContentId,
-                        candidates,
-                    )
-                }
-            }
-        }
-    }
+    ): List<String> = applyScan(descriptor, media, textCandidates, hasAccess, complete = false, warning = warning)
 
     suspend fun applySuccessfulScan(
         descriptor: SourceScanDescriptor,
         media: List<MediaSourceRef>,
         textCandidates: List<TimedTextTrackCandidate>,
         hasAccess: Boolean = true,
+    ): List<String> = applyScan(descriptor, media, textCandidates, hasAccess, complete = true, warning = null)
+
+    private suspend fun applyScan(
+        descriptor: SourceScanDescriptor,
+        media: List<MediaSourceRef>,
+        textCandidates: List<TimedTextTrackCandidate>,
+        hasAccess: Boolean,
+        complete: Boolean,
+        warning: String?,
     ): List<String> =
         database.withWriteTransaction {
             val previous = dao.source(descriptor.sourceId)
-            val generation = (previous?.generation ?: 0L) + 1L
+            val generation = (previous?.generation ?: 0L) + if (complete) 1L else 0L
             val timestamp = nowMs()
             dao.upsertSource(
                 SourceEntity(
@@ -1148,8 +1103,8 @@ class ContentRepository(
                     hasAccess = hasAccess,
                     generation = generation,
                     createdAtMs = previous?.createdAtMs ?: timestamp,
-                    lastIndexedAtMs = timestamp,
-                    lastError = null,
+                    lastIndexedAtMs = if (complete) timestamp else previous?.lastIndexedAtMs,
+                    lastError = warning,
                     removedAtMs = null,
                 ),
             )
@@ -1192,6 +1147,8 @@ class ContentRepository(
                     }
                 }
             }
+            // Only a complete enumeration can prove that a previously seen file disappeared.
+            if (!complete) return@withWriteTransaction collectedCandidateIds
             textStorageDao.deleteOlderCandidates(descriptor.sourceId, generation)
             dao.markOlderAudioLocatorsUnavailable(descriptor.sourceId, generation, timestamp)
             for (contentId in dao.contentIdsForSource(descriptor.sourceId)) {

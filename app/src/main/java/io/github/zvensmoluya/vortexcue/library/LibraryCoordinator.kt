@@ -177,38 +177,17 @@ class LibraryCoordinator(
                     rootUri = null,
                     displayName = "设备媒体库",
                 )
-            val authoritative =
-                if (permissions.hasFullStorageAccess) {
-                    scan.isSuccess
-                } else {
-                    isAuthoritativeSystemAudioScan(permissions.hasAudioAccess, scan.isSuccess)
-                }
-            when {
-                authoritative -> {
-                    val batch = scan.getOrDefault(LibraryScanBatch())
-                    val candidateIds =
-                        repository.applySuccessfulScan(
-                            descriptor,
-                            batch.media,
-                            batch.subtitleSuggestions,
-                        )
-                    val materializedContentIds = textImportCoordinator.materializeCandidates(candidateIds)
-                    repository.reconcileAutomaticTextSelection(materializedContentIds)
-                }
-                scan.getOrDefault(LibraryScanBatch()).media.isNotEmpty() ->
-                    repository.applyIncrementalScan(
-                        descriptor = descriptor,
-                        media = scan.getOrDefault(LibraryScanBatch()).media,
-                        textCandidates = scan.getOrDefault(LibraryScanBatch()).subtitleSuggestions,
-                        warning = "系统音频索引不完整，已保留上次结果",
-                    )
-                else ->
-                    repository.recordSourceScanFailure(
-                        descriptor = descriptor,
-                        message = "无法读取系统媒体目录",
-                        hasAccess = true,
-                    )
-            }
+            scan.fold(
+                onSuccess = { batch ->
+                    val stillAuthorized =
+                        if (permissions.hasFullStorageAccess) appContext.hasFullStorageAccess()
+                        else appContext.hasAudioLibraryPermission()
+                    applyScan(descriptor, batch, isAuthoritativeSystemAudioScan(stillAuthorized, batch.isComplete))
+                },
+                onFailure = {
+                    repository.recordSourceScanFailure(descriptor, "无法读取系统媒体目录", hasAccess = true)
+                },
+            )
         }
     }
 
@@ -225,16 +204,7 @@ class LibraryCoordinator(
                 )
             }
             result.fold(
-                onSuccess = { batch ->
-                    val candidateIds =
-                        repository.applySuccessfulScan(
-                            descriptor = descriptor,
-                            media = batch.media,
-                            textCandidates = batch.subtitleSuggestions,
-                        )
-                    val materializedContentIds = textImportCoordinator.materializeCandidates(candidateIds)
-                    repository.reconcileAutomaticTextSelection(materializedContentIds)
-                },
+                onSuccess = { batch -> applyScan(descriptor, batch) },
                 onFailure = { error ->
                     repository.recordSourceScanFailure(
                         descriptor = descriptor,
@@ -245,6 +215,26 @@ class LibraryCoordinator(
                 },
             )
         }
+    }
+
+    private suspend fun applyScan(
+        descriptor: SourceScanDescriptor,
+        batch: LibraryScanBatch,
+        complete: Boolean = batch.isComplete,
+    ) {
+        val candidateIds =
+            if (complete) {
+                repository.applySuccessfulScan(descriptor, batch.media, batch.subtitleSuggestions)
+            } else {
+                repository.applyIncrementalScan(
+                    descriptor,
+                    batch.media,
+                    batch.subtitleSuggestions,
+                    warning = "部分目录暂时无法读取，已保留上次结果",
+                )
+            }
+        val materializedContentIds = textImportCoordinator.materializeCandidates(candidateIds)
+        repository.reconcileAutomaticTextSelection(materializedContentIds)
     }
 
     private fun launchScan(sourceId: String, block: suspend () -> Unit) {

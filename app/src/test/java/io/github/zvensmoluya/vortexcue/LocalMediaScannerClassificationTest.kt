@@ -29,11 +29,23 @@ class LocalMediaScannerClassificationTest {
 
             val index = LocalMediaScanner.indexSharedStorage(root)
 
+            assertTrue(index.isComplete)
             assertEquals(listOf("episode.wav"), index.audio.map { it.file.name })
             assertEquals(listOf("episode.wav.vtt"), index.subtitles.map { it.file.name })
             assertEquals("Download/RJ12345678/Work/wav", index.audio.single().relativeFolder)
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun emptyDirectoryAndUnavailableDirectoryHaveDifferentScanResults() = runBlocking {
+        val root = Files.createTempDirectory("vortexcue-empty").toFile()
+        try {
+            assertTrue(LocalMediaScanner.indexSharedStorage(root).isComplete)
+            assertFalse(LocalMediaScanner.indexSharedStorage(root.resolve("missing")).isComplete)
+        } finally {
+            root.delete()
         }
     }
 }

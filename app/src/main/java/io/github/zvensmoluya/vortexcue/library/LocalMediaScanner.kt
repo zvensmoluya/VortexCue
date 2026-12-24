@@ -11,7 +11,9 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import io.github.zvensmoluya.vortexcue.core.model.*
 import java.io.File
+import java.io.IOException
 import java.util.ArrayDeque
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -101,20 +103,26 @@ class LocalMediaScanner(private val context: Context) {
                         )
                     }
                 }
-            } ?: emptyList()
+            } ?: throw IOException("无法读取系统音频索引")
         }
 
     suspend fun scanFullStorage(
         root: File = Environment.getExternalStorageDirectory(),
     ): LibraryScanBatch =
         withContext(Dispatchers.IO) {
-            val indexedAudio = runCatching { scanSystemAudio() }.getOrDefault(emptyList())
+            val indexedAudio = try {
+                scanSystemAudio()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
             val fileIndex = indexSharedStorage(root)
             val indexedPaths =
-                indexedAudio.mapNotNullTo(hashSetOf()) { media ->
+                indexedAudio.orEmpty().mapNotNullTo(hashSetOf()) { media ->
                     media.storageRelativePath()
                 }
-            val media = indexedAudio.toMutableList()
+            val media = indexedAudio.orEmpty().toMutableList()
 
             fileIndex.audio.forEach { entry ->
                 currentCoroutineContext().ensureActive()
@@ -151,6 +159,7 @@ class LocalMediaScanner(private val context: Context) {
             LibraryScanBatch(
                 media = media.distinctBy { it.uri.toString() },
                 subtitleSuggestions = suggestions,
+                isComplete = indexedAudio != null && fileIndex.isComplete,
             )
         }
 
@@ -161,13 +170,24 @@ class LocalMediaScanner(private val context: Context) {
             pending.add(PendingFolder(rootId, folder.displayName))
             val results = mutableListOf<MediaSourceRef>()
             val subtitles = mutableListOf<DiscoveredSubtitle>()
+            var isComplete = true
 
             while (pending.isNotEmpty()) {
                 currentCoroutineContext().ensureActive()
                 val current = pending.removeFirst()
                 val childrenUri =
                     DocumentsContract.buildChildDocumentsUriUsingTree(folder.uri, current.documentId)
-                resolver.query(childrenUri, DocumentProjection, null, null, null)?.use { cursor ->
+                val children = resolver.query(childrenUri, DocumentProjection, null, null, null)
+                if (children == null) {
+                    isComplete = false
+                    continue
+                }
+                children.use { cursor ->
+                    if (cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING) ||
+                        cursor.extras.getString(DocumentsContract.EXTRA_ERROR) != null
+                    ) {
+                        isComplete = false
+                    }
                     val idIndex =
                         cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                     val nameIndex =
@@ -223,6 +243,7 @@ class LocalMediaScanner(private val context: Context) {
             LibraryScanBatch(
                 media = results,
                 subtitleSuggestions = matchSubtitles(results, subtitles),
+                isComplete = isComplete,
             )
         }
 
@@ -372,12 +393,21 @@ class LocalMediaScanner(private val context: Context) {
             val pending = ArrayDeque<File>()
             val audio = mutableListOf<SharedStorageFile>()
             val subtitles = mutableListOf<SharedStorageFile>()
-            if (root.isDirectory) pending += root
+            var isComplete = true
+            pending += root
 
             while (pending.isNotEmpty()) {
                 currentCoroutineContext().ensureActive()
                 val directory = pending.removeFirst()
-                val children = runCatching { directory.listFiles()?.toList() }.getOrNull().orEmpty()
+                val children = try {
+                    directory.listFiles()
+                } catch (_: SecurityException) {
+                    null
+                }
+                if (children == null) {
+                    isComplete = false
+                    continue
+                }
                 children.forEach { file ->
                     currentCoroutineContext().ensureActive()
                     if (file.isDirectory) {
@@ -392,7 +422,7 @@ class LocalMediaScanner(private val context: Context) {
                     }
                 }
             }
-            return SharedStorageFileIndex(audio = audio, subtitles = subtitles)
+            return SharedStorageFileIndex(audio = audio, subtitles = subtitles, isComplete = isComplete)
         }
     }
 }
@@ -400,6 +430,7 @@ class LocalMediaScanner(private val context: Context) {
 internal data class SharedStorageFileIndex(
     val audio: List<SharedStorageFile>,
     val subtitles: List<SharedStorageFile>,
+    val isComplete: Boolean,
 )
 
 internal data class SharedStorageFile(

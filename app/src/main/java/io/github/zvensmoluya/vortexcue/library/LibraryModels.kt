@@ -28,6 +28,7 @@ data class LibrarySourceState(
 data class LibraryScanBatch(
     val media: List<MediaSourceRef> = emptyList(),
     val subtitleSuggestions: List<TimedTextTrackCandidate> = emptyList(),
+    val isComplete: Boolean = true,
 )
 
 internal data class LibraryScanScope(
