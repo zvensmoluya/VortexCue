@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Test
@@ -85,6 +86,30 @@ class TimelineStorageTest {
             listOf(RevisionArtifactRole.AsrWorkUnit.name, RevisionArtifactRole.AsrWorkUnit.name),
             readRows.map { it.relation.role },
         )
+    }
+
+    @Test
+    fun `silent windows extend partial coverage without changing or replacing earlier cues`() = runBlocking {
+        val timeline = CanonicalTextNormalizer.normalizeGenerated(listOf(SubtitleCue(0L, 1_000L, "speech")))
+        val artifact = storage.publishTimelineArtifact(TextArtifactKind.FinalTimeline, timeline)
+        suspend fun publish(endMs: Long) = storage.createRevision(
+            contentId = ContentId,
+            role = TimelineRole.Source,
+            completeness = TimelineCompleteness.Partial,
+            artifacts = listOf(RevisionArtifactRole.Timeline to artifact),
+            contentHash = canonicalContentHash(timeline),
+            cueCount = 1,
+            coveredEndMs = endMs,
+        )
+
+        val first = publish(300_000L)
+        val extended = publish(303_000L)
+        assertNotEquals(first.revisionId, extended.revisionId)
+        assertEquals(300_000L, storage.revision(first.revisionId)?.coveredEndMs)
+        assertEquals(303_000L, storage.revision(extended.revisionId)?.coveredEndMs)
+        assertEquals(extended, publish(303_000L))
+        assertEquals(timeline, reader.read(first.revisionId))
+        assertEquals(timeline, reader.read(extended.revisionId))
     }
 
     @Test

@@ -107,6 +107,7 @@ class TextStorageRepository(
                 contentId = contentId,
                 role = role,
                 completeness = completeness,
+                coveredEndMs = coveredEndMs,
                 artifacts = artifacts,
                 sourceRevision = sourceRevision,
                 assemblerVersion = assemblerVersion,
@@ -183,6 +184,7 @@ class TextStorageRepository(
         contentId: String,
         role: TimelineRole,
         completeness: TimelineCompleteness,
+        coveredEndMs: Long?,
         artifacts: List<Pair<RevisionArtifactRole, StoredTextArtifact>>,
         sourceRevision: StoredTimelineRevision?,
         assemblerVersion: Int,
@@ -200,6 +202,11 @@ class TextStorageRepository(
                     artifacts.forEach { (artifactRole, artifact) ->
                         output.writeUTF(artifactRole.name)
                         output.writeUTF(artifact.artifactId)
+                    }
+                    // A silent window advances the partial prefix without changing its cues.
+                    // Keep the existing identity format for imported and final timelines.
+                    if (completeness == TimelineCompleteness.Partial && coveredEndMs != null) {
+                        output.writeLong(coveredEndMs)
                     }
                 }
                 buffer.toByteArray()
