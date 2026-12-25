@@ -87,7 +87,13 @@ Android 11+ 首次使用时引导用户在系统特殊权限页一次开启“�
 
 翻译配置提供协议选择、可编辑的 Base URL、自动发现的模型选择、思考强度、API Key、目标语言和展示模式。思考强度使用可拖动并吸附的四档选择器“关 / 低 / 中 / 高”，默认关闭；产品不暴露 `xhigh`、`max` 或 token budget，协议适配器把统一档位翻译为各提供商参数。官方示例只展示服务根地址或 `/v1` 地址；用户不需要填写 `/responses`、`/chat/completions` 或其他资源路径，应用根据协议在内部补全。Base URL 或协议变化后静默尝试拉取可用模型，不提供刷新按钮；服务不提供模型目录时仍允许直接填写模型。模型列表保持轻量，不展示价格或账户信息。使用 Chat Completions 协议与 OpenRouter 官方地址时，模型下方按需显示紧凑的路由配置：自动选择、省钱优先、速度优先或指定提供商；指定提供商后才动态读取该模型的端点并显示回退选择，不增加独立的 OpenRouter 页面。用户可以发送一个低额度测试请求，确认所选协议、地址、模型、思考强度、路由和 Key 真正可用。每次生成 attempt 固化提交时的思考强度与 OpenRouter 路由，后续配置变化不影响正在执行的任务。翻译适配器必须显式发送所选思考配置并限制单次输出预算，不能把长时间思考伪装成网络等待。Key 由 Android Keystore 加密保存，Endpoint 必须经过 HTTPS 与主机校验。
 
-ASR 配置先选择提供商，再选择该提供商的模型；OpenRouter 提供 Whisper large-v3，以及实验性的 Qwen3 ASR 1.7B 和 MAI-Transcribe 2.5，并保留可编辑的 Base URL。Grok STT 已因产品音频识别质量不佳而退出可选列表，历史配置回退到 Whisper large-v3。本项目对 OpenAI 官方提供商当前只开放 Whisper-1，固定使用官方 `/v1/audio/transcriptions` multipart 上传协议，不复用 OpenRouter 的 JSON 音频协议。GPT Transcribe 等只能返回纯文本、不能返回可用时间轴的模型不进入可选列表；未来只有在官方提供时间轴后才重新评估。ASR 请求按提供商共享传输边界，但每个模型由独立适配器固定请求契约、时间轴解析和响应正规化；Qwen3 ASR 1.7B 固定请求 `verbose_json` 的 segment 时间戳，使用 `175s + 3s overlap` 的上传窗口，并把 OpenRouter 返回的语言全名映射为 BCP-47。MAI-Transcribe 2.5 也使用 175 秒窗口和 3 秒重叠，固定请求 `verbose_json` 的 `word` 时间戳，按句末标点、停顿和长度在本地断句，保留日语零时长标点。整窗分段不能替代词时间戳。Whisper 模型继续使用 `300s + 3s overlap`；窗口参数在任务 attempt 创建时冻结，恢复中的任务不跟随之后的模型策略变化。所有 ASR 模型共享版本化的 overlap seam：新窗口 checkpoint 保留上传范围内的完整 cue，相邻窗口按文字、时间与顺序对齐重复证据；ownership 作为默认归属，仅在两侧文字不兼容且时间范围冲突时于接缝处分界，避免把长 cue 错误拉伸到另一侧；旧 `fixed_v1` checkpoint 继续使用原语义，不静默重发历史付费请求。用户可以发送一个极短的测试音频确认连接，测试不会创建同步文字结果。ASR 源语言属于单次运行属性，不进入模型配置；启动声音识别时可选择自动检测、日语、英语或简体中文，并把选择冻结到任务 snapshot。
+ASR 配置先选服务，再选模型。OpenRouter 默认使用 Whisper large-v3，实验模型包括 Qwen3 ASR 1.7B、MAI-Transcribe 2.5、Voxtral Mini 3.1、Voxtral Small 3.1 和 Scribe v3。Grok STT 的历史配置回退到 Whisper large-v3。OpenAI 官方服务只开放 Whisper-1，固定使用官方 `/v1/audio/transcriptions` multipart 上传协议。只能返回纯文本、缺少可用时间轴的模型暂不提供。
+
+OpenRouter 保留可编辑的 Base URL。使用官方转写地址时，识别路由默认自动选择，也可指定提供商。打开提供商列表时按模型读取公开目录，仅展示声明支持所需时间戳的端点。允许回退时优先尝试所选提供商，禁止回退时只允许该提供商。切换识别模型后恢复自动选择并提示。识别与翻译的路由各自独立，连接测试使用当前选择，任务创建时固化本次路由和窗口参数。服务返回的请求编号、费用和实际提供商名称按原值记录，未报告的提供商留空。
+
+ASR 共用传输层，每个模型单独注册请求、时间戳解析和语言处理。OpenRouter Whisper、Qwen3 ASR 和两个 Voxtral 使用 `verbose_json` 的分段时间戳。MAI 和 Scribe 使用逐词时间戳，按句末标点、停顿和长度在本地断句，保留日语零时长标点。整窗分段不能替代词时间戳。Whisper 使用 300 秒窗口，其他模型使用 175 秒窗口，均重叠 3 秒。
+
+所有 ASR 模型共享版本化的 overlap seam：新窗口 checkpoint 保留上传范围内的完整 cue，相邻窗口按文字、时间与顺序对齐重复证据；ownership 作为默认归属，仅在两侧文字不兼容且时间范围冲突时于接缝处分界，避免把长 cue 错误拉伸到另一侧；旧 `fixed_v1` checkpoint 继续使用原语义，不静默重发历史付费请求。用户可以发送一个极短的测试音频确认连接，测试不会创建同步文字结果。ASR 源语言属于单次运行属性，不进入模型配置；启动声音识别时可选择自动检测、日语、英语或简体中文，并把选择冻结到任务 snapshot。
 
 生成自动使用当前配置：已有文字优先翻译，没有文字才执行 ASR；进入 ASR 时即使只有一条音轨也停留在运行弹窗，让用户确认音轨和本次识别语言。完整 ASR 时间轴在正式发布前固定经过 Source Preparation：明确选择简体中文时，先用本地确定性转换统一为简体，保留 cue ID 与时间；自动检测不会擅自决定中文简繁。随后代码移除明确标记的声音事件，并把版本化的 Whisper 污染模式作为可疑 flag；配置了翻译模型时再以内部固定的低思考专属全量扫描生成稀疏 `DROP` / `REPLACE` patch 和目标语言无关的精简 `SourceContext`，该档位不继承用户为翻译选择的思考强度，也不增加产品开关。提供商以明确的 400/422 响应拒绝 `reasoning` / `thinking` 控制参数时，只允许一次不携带该参数的兼容重发；超时、空输出和普通模型错误不触发该重发。未配置模型或扫描失败时以确定性结果降级完成。该阶段不新增 cue、不改变时间、不拆分合并；`DROP` 只让相应时段成为字幕空白。翻译只读取处理后的 final source revision 及冻结 `SourceContext`，不再修复 ASR，也不由并发批次反向维护记忆。简中翻译会把非词汇语气标记、网络速记和其他表达性符号自然化为中文措辞或标点，避免重复情绪表达和模型新增的括号式说明；真实原文括号仍保留。
 
@@ -107,9 +113,9 @@ Normal Player 的主体固定为“上一句弱化 / 当前句主视觉 / 下一
 
 ## 8. 数据与迁移
 
-Room 当前 schema 为 v15。`Work`、`WorkPart` 和作品进度独立持久化；`playlist_entry` 统一引用 Work 或 Content；Current Queue 保存可空的来源 Work/歌单入口上下文。v10→v11 保留旧歌单及顺序并迁移为 Content 入口，不自动创建 Work。`playlist.system_role` 继续唯一标识默认收藏。来源卡片由可用音频 locator 的 `sourceId + inferred work root` 动态聚合，RJ 根作为可信作品候选边界。
+Room 当前 schema 为 v17。`Work`、`WorkPart` 和作品进度独立持久化；`playlist_entry` 统一引用 Work 或 Content；Current Queue 保存可空的来源 Work/歌单入口上下文。v10→v11 保留旧歌单及顺序并迁移为 Content 入口，不自动创建 Work。`playlist.system_role` 继续唯一标识默认收藏。来源卡片由可用音频 locator 的 `sourceId + inferred work root` 动态聚合，RJ 根作为可信作品候选边界。
 
-v7→v8 通过自动迁移保留任务、结果和手测诊断数据，v8→v9 手动把旧虚拟文件夹和单归属成员关系迁移为同名多对多歌单。v9→v10 建立并保护默认收藏；v10→v11 把旧歌单成员无损迁移为 Content 类型 `playlist_entry`，为 Queue 增加来源上下文，作品表保持为空；v11→v12 保存翻译思考强度；v12→v13 新增独立的 `generation_runtime_status`，持久化正在发生的阶段事实，但不改变只按已提交 Artifact 推进的任务进度；v13→v14 为任务快照冻结媒体 locator、输入 source revision/hash 和预期切换的文字轨；v14→v15 新增 `source_preparation_checkpoint`，并在 attempt 中冻结 preparation policy version 与 prompt hash；v15→v16 保存 OpenRouter 路由并冻结到 attempt。现有多归属、播放时间、同步文字和忽略状态保持；旧 RJ 不自动吸收，用户可删除旧歌单后重新导入。v6 及其他不兼容版本仍允许破坏性重建。
+v7→v8 通过自动迁移保留任务、结果和手测诊断数据，v8→v9 手动把旧虚拟文件夹和单归属成员关系迁移为同名多对多歌单。v9→v10 建立并保护默认收藏；v10→v11 把旧歌单成员无损迁移为 Content 类型 `playlist_entry`，为 Queue 增加来源上下文，作品表保持为空；v11→v12 保存翻译思考强度；v12→v13 新增独立的 `generation_runtime_status`，持久化正在发生的阶段事实，但不改变只按已提交 Artifact 推进的任务进度；v13→v14 为任务快照冻结媒体 locator、输入 source revision/hash 和预期切换的文字轨；v14→v15 新增 `source_preparation_checkpoint`，并在 attempt 中冻结 preparation policy version 与 prompt hash；v15→v16 保存 OpenRouter 翻译路由并冻结到 attempt。v16→v17 增加独立的 ASR 路由和请求提供商名称，旧配置和进行中的任务继续自动路由。现有多归属、播放时间、同步文字和忽略状态保持；旧 RJ 不自动吸收，用户可删除旧歌单后重新导入。v6 及其他不兼容版本仍允许破坏性重建。
 
 重建清理应用私有旧字幕缓存、旧 result/checkpoint VTT、孤立凭据文件和旧的 Home shortcut 数据；保留 Settings、用户原始媒体和 SAF 外部字幕文件。数据库不再把 `lastSurface` 当作启动入口；`PlayerSurface` 只管理运行期 Normal/Calibration/Glow 层级。
 
@@ -123,7 +129,7 @@ ASR window 与 translation batch 由固定数量的 worker 按序领取，先发
 
 ## 9. 验收
 
-自动化覆盖：默认收藏保护、异构歌单引用、Work/Part 所有权、RJ 识别、格式副本合并、语义版本隔离、显式整理旧内容、作品队列展开与进度上下文；系统与文件夹只发现音频、位置稳定分组和自然排序；字幕 canonicalization、Source Preparation patch/协议、Artifact 审计与 GC；Room 首次创建、v7→v8、v8→v9、v9→v10、v10→v11、v11→v12、v12→v13、v13→v14、v14→v15 保留迁移与不兼容版本破坏性重建。
+自动化覆盖：默认收藏保护、异构歌单引用、Work/Part 所有权、RJ 识别、格式副本合并、语义版本隔离、显式整理旧内容、作品队列展开与进度上下文；系统与文件夹只发现音频、位置稳定分组和自然排序；字幕 canonicalization、Source Preparation patch/协议、Artifact 审计与 GC；Room 首次创建、v7→v8、v8→v9、v9→v10、v10→v11、v11→v12、v12→v13、v13→v14、v14→v15、v15→v16、v16→v17 保留迁移与不兼容版本破坏性重建。
 
 Compose UI 覆盖四 Tab、统一歌单列表中的作品与作品详情、混合歌单、全部内容、可信 RJ 作品导入、普通来源多目标导入、Mini Player、Queue、配置校验和 Back Stack。默认验证命令：
 

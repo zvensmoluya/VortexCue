@@ -29,7 +29,7 @@ V1 不包含：
 
 `SyncTextScheme` 是一个命名完整方案，保存：
 
-- Whisper 或实验性的 Qwen3 ASR 1.7B、MAI-Transcribe 2.5 ASR profile；
+- Whisper 或实验性的 Qwen3 ASR 1.7B、MAI-Transcribe 2.5、Voxtral Mini / Small 3.1、Scribe v3。
 - ASR 凭据引用；
 - 翻译协议、HTTPS Endpoint、Model 和翻译凭据引用；
 - 默认目标语言与展示模式。
@@ -137,10 +137,11 @@ Endpoint 可以使用界面模板或自定义 HTTPS 地址。Model 只允许手�
 
 ## 6. ASR 与媒体
 
-Whisper 是默认 profile。任务创建时冻结所选 profile 和窗口参数。
+Whisper 是默认 profile。任务创建时冻结所选 profile、窗口参数和独立的 ASR 路由。官方 OpenRouter 转写地址支持自动路由和指定提供商。打开提供商列表时读取公开转写目录，仅显示当前模型下声明支持 `verbose_json` 和所需时间粒度的端点。允许回退时发送 `provider.order`，锁定时发送 `provider.only`。自动路由、自定义地址和 OpenAI 官方接口均不传此参数。
 
-- Whisper 使用 300 秒上传窗口，Qwen3 ASR 1.7B 和 MAI-Transcribe 2.5 使用 175 秒上传窗口；
-- MAI 通过 OpenRouter 请求 `verbose_json` 和 `["word"]`，独立解析 `words` 数组。句末标点、超过 800 毫秒的停顿、6 秒或 72 字符上限触发分句。零时长标点附到前一词，保留其时间。明确空白的响应可以完成静音窗口，有文字却没有有效词时间轴时报告时间轴错误；
+- Whisper 使用 300 秒上传窗口，其余识别模型使用 175 秒上传窗口。
+- OpenRouter 的 Whisper、Qwen3 ASR 和两个 Voxtral 版本请求 `verbose_json` 与 `["segment"]`。两个 Voxtral 模型分别注册，复用同一套分段解析。缺少检测语言时沿用本次指定的语言。
+- MAI 和 Scribe 通过 OpenRouter 请求 `verbose_json` 和 `["word"]`，按句末标点、超过 800 毫秒的停顿、6 秒或 72 字符上限分句。零时长标点附到前一词，保留其时间。Scribe 同样处理零时长的汉字，并将 `jpn` 等语言码转成短码。明确空白的响应可以完成静音窗口，有文字却没有有效词时间轴时报告时间轴错误。
 - 相邻窗口 3 秒 overlap，上传区间与结果所有权区间分离；
 - 单请求 base64 编码上限 24 MiB；
 - 容量失败只允许把原始窗口二分一次，子窗口不递归切分，再次容量失败按模型或供应商不兼容终止；

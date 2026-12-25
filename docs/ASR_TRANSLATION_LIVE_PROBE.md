@@ -22,8 +22,17 @@ At least one provider key is required when the probe is enabled:
 money or require network access.
 
 `VORTEX_LIVE_ASR_PROFILE` selects the production model adapter. OpenRouter currently accepts
-`OpenRouterWhisperV1` (the default), `OpenRouterQwen3Asr17BV1` and `OpenRouterMaiTranscribe25V1`.
+`OpenRouterWhisperV1` (the default), `OpenRouterQwen3Asr17BV1`, `OpenRouterMaiTranscribe25V1`,
+`OpenRouterVoxtralMini31V1`, `OpenRouterVoxtralSmall31V1` and `OpenRouterScribeV3V1`.
 Use the profile name exactly. Unknown names, including model slugs, fall back to Whisper.
+
+For an official OpenRouter ASR endpoint, use `VORTEX_LIVE_ASR_PROVIDER` to pin a
+`provider_slug` from the [transcription catalogue](https://openrouter.ai/api/v1/audio/transcriptions/models).
+For example, `deepinfra/us` is a route for `OpenRouterQwen3Asr17BV1`. Both the bundled
+probe and the media test use `provider.only` by default when a slug is supplied.
+Set `VORTEX_LIVE_ASR_ALLOW_FALLBACKS=1` to use `provider.order` instead. An empty slug
+keeps automatic routing. A requested route and a provider reported in the response
+are recorded separately in the media report.
 
 ## Run on Windows
 
@@ -73,7 +82,7 @@ media switch prevents a saved path from making normal provider smoke runs upload
 The optional start and duration values default to the first 225 seconds. The host test plans the
 requested range with the production fixed-window planner, converts each upload window to a temporary
 16 kHz mono WAV, and never uploads the original file. To exercise overlapping windows, use more than
-175 seconds for MAI and Qwen3 ASR, or more than 300 seconds for Whisper.
+175 seconds for MAI, Qwen3 ASR, Voxtral and Scribe, or more than 300 seconds for Whisper.
 
 ```powershell
 $env:VORTEX_LIVE_MEDIA_TEST="1"
