@@ -152,6 +152,7 @@ private fun parseWordTimeline(
         throw timelineFailure("$modelName response omitted word timestamps")
     }
     val tokens = mutableListOf<AsrTimestampedToken>()
+    val leadingWords = StringBuilder()
     for (element in words) {
         val value = element as? JsonObject ?: throw timelineFailure("Invalid $modelName word")
         val word = value.string("word")?.trim() ?: throw timelineFailure("Missing $modelName word")
@@ -164,7 +165,12 @@ private fun parseWordTimeline(
         val startMs = secondsToMilliseconds(start)
         val endMs = secondsToMilliseconds(end)
         if (endMs > startMs) {
-            tokens += AsrTimestampedToken(startMs, endMs, word)
+            val text = if (leadingWords.isEmpty()) word else leadingWords.append(word).toString()
+            leadingWords.clear()
+            tokens += AsrTimestampedToken(startMs, endMs, text)
+        } else if (tokens.isEmpty() && mergeZeroDurationWords) {
+            // Scribe can start a window with untimed characters. Keep the first timed word's bounds.
+            leadingWords.append(word)
         } else if (tokens.isNotEmpty() && (mergeZeroDurationWords || word.none(Char::isLetterOrDigit))) {
             // Both models split off punctuation. Scribe also emits occasional zero-length kanji.
             val previous = tokens.last()

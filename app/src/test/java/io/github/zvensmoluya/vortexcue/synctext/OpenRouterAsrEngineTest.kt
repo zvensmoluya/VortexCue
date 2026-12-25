@@ -264,6 +264,38 @@ class OpenRouterAsrEngineTest {
     }
 
     @Test
+    fun `Scribe v3 merges a zero duration first word into the next timed word`() {
+        val response =
+            """{"language":"jpn","text":"今日","words":[
+                {"word":"今","start":0.08,"end":0.08},
+                {"word":"日","start":0.08,"end":0.24}
+            ]}"""
+        val parsed = OpenRouterScribeV3Adapter.parseResponse(Json.parseToJsonElement(response).jsonObject, "ja")
+
+        assertEquals(listOf(AsrTimestampedToken(80L, 240L, "今日")), parsed.timeline)
+        assertThrows(AsrException::class.java) { parseMai(response) }
+    }
+
+    @Test
+    fun `Scribe v3 preserves multiple leading zero duration words in order only on the first timed word`() {
+        val response =
+            """{"text":"「今日は晴れ」","words":[
+                {"word":"「","start":0,"end":0},
+                {"word":"今","start":0.04,"end":0.04},
+                {"word":"日","start":0.08,"end":0.08},
+                {"word":"は","start":0.12,"end":0.24},
+                {"word":"晴れ","start":0.25,"end":0.58},
+                {"word":"」","start":0.58,"end":0.58}
+            ]}"""
+        val parsed = OpenRouterScribeV3Adapter.parseResponse(Json.parseToJsonElement(response).jsonObject, "ja")
+
+        assertEquals(
+            listOf(AsrTimestampedToken(120L, 240L, "「今日は"), AsrTimestampedToken(250L, 580L, "晴れ」")),
+            parsed.timeline,
+        )
+    }
+
+    @Test
     fun `Scribe v3 normalizes ISO language codes and accepts empty arrays for silence`() {
         val codes = mapOf("ja" to "ja", "eng" to "en", "kor" to "ko", "zho" to "zh-CN", "cmn" to "zh-CN")
         for ((code, expected) in codes) {
@@ -281,6 +313,7 @@ class OpenRouterAsrEngineTest {
             listOf(
                 """{"text":"Hello","segments":[{"start":0,"end":175,"text":"Hello"}],"words":[]}""",
                 """{"text":"Hello","words":[{"word":"Hello","start":1,"end":1}]}""",
+                """{"text":"今日","words":[{"word":"今","start":0,"end":0},{"word":"日","start":0.08,"end":0.08}]}""",
                 """{"text":"Hello","words":[{"word":"Hello","start":1,"end":0}]}""",
             )
         for (response in responses) {
