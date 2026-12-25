@@ -10,6 +10,7 @@ import io.github.zvensmoluya.vortexcue.core.model.TimedTextReadiness
 import io.github.zvensmoluya.vortexcue.data.db.ActiveMediaLocatorEntity
 import io.github.zvensmoluya.vortexcue.data.db.ContentEntity
 import io.github.zvensmoluya.vortexcue.data.db.ContentIdentityEntity
+import io.github.zvensmoluya.vortexcue.data.db.GenerationTaskEntity
 import io.github.zvensmoluya.vortexcue.data.db.MediaLocatorEntity
 import io.github.zvensmoluya.vortexcue.data.db.SyncTextRunnerLeaseEntity
 import io.github.zvensmoluya.vortexcue.data.db.TextSelectionEntity
@@ -842,7 +843,7 @@ class SyncTextTaskRunnerRecoveryTest {
     private lateinit var artifactStore: MemoryTextArtifactStore
     private lateinit var textStorage: TextStorageRepository
     private lateinit var revisionReader: TimelineRevisionReader
-    private lateinit var rawResponses: MemoryRawResponseStore
+    private lateinit var rawResponses: RawResponseStore
     private lateinit var repository: SyncTextRepository
     private lateinit var credentials: MemoryCredentialStore
 
@@ -1367,12 +1368,13 @@ class SyncTextTaskRunnerRecoveryTest {
     private suspend fun submitSourceTask(
         input: GenerationInput = GenerationInput.AudioTrack("audio:0"),
         allowAsrFallback: Boolean = false,
+        profile: AsrProfile = AsrProfile.OpenRouterWhisperV1,
     ): GenerationTaskSummary {
         repository.saveCredential("asr-metered", "ASR", CredentialPurpose.Asr, "secret")
         val scheme =
             repository.createScheme(
                 name = "Metered ASR",
-                asrProfile = AsrProfile.OpenRouterWhisperV1,
+                asrProfile = profile,
                 asrCredentialId = "asr-metered",
                 isDefault = true,
             )
@@ -1385,6 +1387,139 @@ class SyncTextTaskRunnerRecoveryTest {
                 allowAsrFallback = allowAsrFallback,
             ),
         )
+    }
+
+    @Test
+    fun `continuing an old Scribe failure publishes the paid response without extracting or charging again`() = runBlocking {
+        rawResponses = PrivateRawResponseStore(RuntimeEnvironment.getApplication())
+        val failed = failScribeWindow()
+        val dao = database.syncTextDao()
+        val original = dao.requestAttempts(failed.currentAttemptId).single()
+        assertNull(original.costUsd)
+
+        repository.retryForContent(RunnerContentId)
+        assertTrue(runner(EventAsrEngine(), onExtract = { error("Paid audio must not be extracted again") }).runUntilIdle())
+
+        val task = requireNotNull(dao.task(failed.taskId))
+        assertEquals(GenerationTaskState.Completed.name, task.state)
+        assertEquals(failed.currentAttemptId, task.currentAttemptId)
+        val request = dao.requestAttempts(task.currentAttemptId).single()
+        assertEquals(original.copy(totalTokens = 18L, costUsd = "0.00972"), request)
+        val window = dao.asrWindows(task.currentAttemptId).single()
+        assertEquals("Completed", window.state)
+        assertEquals(1, window.cueCount)
+        assertEquals("0.00972", window.costUsd)
+        val final = requireNotNull(repository.currentSourceResult(RunnerContentId))
+        assertEquals(GeneratedResultCompleteness.Final, final.completeness)
+        assertEquals(UsageRecord(totalTokens = 18L, costUsd = "0.00972"), final.usage)
+        val published = revisionReader.read(final.sourceRevisionId).cues.single()
+        assertEquals("今日は", published.text)
+        assertEquals(80L, published.startMs)
+        assertEquals(400L, published.endMs)
+    }
+
+    @Test
+    fun `failed Scribe parsing stores usage and a still invalid response never triggers another upload`() = runBlocking {
+        val usage = UsageRecord(totalTokens = 7L, costUsd = "0.01")
+        val failed = failScribeWindow(
+            """{"words":[{"word":"音","start":0.08,"end":0.08}],"usage":{"cost":0.01,"total_tokens":7}}""",
+            usage,
+        )
+        val dao = database.syncTextDao()
+        val original = dao.requestAttempts(failed.currentAttemptId).single()
+        assertEquals(usage.costUsd, original.costUsd)
+        assertEquals(usage.totalTokens, original.totalTokens)
+        // Simulate interruption after recording the failure, with another worker still pending.
+        val window = dao.asrWindows(failed.currentAttemptId).single()
+        dao.upsertAsrWindows(
+            listOf(
+                window.copy(state = "Running"),
+                window.copy(windowId = "unstarted", ordinal = 1, state = "Waiting", errorMessage = null),
+            ),
+        )
+        repository.resumeTask(failed.taskId)
+        assertTrue(runner(EventAsrEngine(), onExtract = { error("Do not retry invalid timestamps") }).runUntilIdle())
+
+        val blocked = requireNotNull(dao.task(failed.taskId))
+        assertEquals(GenerationTaskState.NeedsAttention.name, blocked.state)
+        assertEquals(GenerationErrorCategory.Timeline.name, blocked.errorCategory)
+        assertEquals(listOf(original), dao.requestAttempts(failed.currentAttemptId))
+        assertNull(repository.currentSourceResult(RunnerContentId))
+    }
+
+    @Test
+    fun `missing retained Scribe file stops locally instead of repeating the request`() = runBlocking {
+        val failed = failScribeWindow()
+        val dao = database.syncTextDao()
+        val request = dao.requestAttempts(failed.currentAttemptId).single()
+        rawResponses.delete(requireNotNull(request.rawResponseFileName))
+
+        repository.resumeTask(failed.taskId)
+        assertTrue(runner(EventAsrEngine(), onExtract = { error("Missing file must not trigger a new upload") }).runUntilIdle())
+        assertEquals(GenerationErrorCategory.Storage.name, dao.task(failed.taskId)?.errorCategory)
+        assertEquals(listOf(request), dao.requestAttempts(failed.currentAttemptId))
+    }
+
+    @Test
+    fun `a newer failed request prevents replay of an older Scribe response for that window`() = runBlocking {
+        val failed = failScribeWindow()
+        val dao = database.syncTextDao()
+        val original = dao.requestAttempts(failed.currentAttemptId).single()
+        dao.upsertRequestAttempt(
+            original.copy(
+                requestAttemptId = "newer", sequence = original.sequence + 1,
+                httpStatus = 503, errorCategory = GenerationErrorCategory.TemporaryNetwork.name, rawResponseFileName = null,
+            ),
+        )
+        repository.resumeTask(failed.taskId)
+        assertTrue(runner(EventAsrEngine()).runUntilIdle())
+        val requests = dao.requestAttempts(failed.currentAttemptId)
+        assertEquals(3, requests.size)
+        assertEquals(original, requests.first())
+        assertEquals("event-asr", requests.last().providerRequestId)
+    }
+
+    @Test
+    fun `expired Scribe responses cannot be reused`() = runBlocking {
+        val failed = failScribeWindow()
+        val dao = database.syncTextDao()
+        val request = dao.requestAttempts(failed.currentAttemptId).single()
+        dao.upsertRequestAttempt(request.copy(retainUntilMs = 1L))
+
+        repository.resumeTask(failed.taskId)
+        assertTrue(runner(EventAsrEngine()).runUntilIdle())
+        assertEquals(GenerationTaskState.Completed.name, dao.task(failed.taskId)?.state)
+        assertEquals(2, dao.requestAttempts(failed.currentAttemptId).size)
+    }
+
+    private suspend fun failScribeWindow(
+        raw: String = """{
+            "language":"jpn",
+            "words":[{"word":"今","start":0.08,"end":0.08},{"word":"日","start":0.08,"end":0.24},
+                     {"word":"は","start":0.24,"end":0.4}],
+            "usage":{"total_tokens":18,"cost":0.00972}
+        }""",
+        usage: UsageRecord = UsageRecord(),
+    ): GenerationTaskEntity {
+        insertAudioContent(durationMs = 100_000L)
+        val task = submitSourceTask(profile = AsrProfile.OpenRouterScribeV3V1)
+        val oldEngine = object : AsrEngine {
+            override suspend fun transcribe(request: AsrRequest): AsrWindowResult =
+                throw AsrException(
+                    GenerationErrorCategory.Timeline,
+                    retryable = false,
+                    shouldSplit = false,
+                    httpStatus = 200,
+                    requestId = "original-response",
+                    rawResponse = raw.toByteArray(),
+                    message = "Scribe v3 word has no duration",
+                    usage = usage,
+                )
+        }
+        assertTrue(runner(oldEngine).runUntilIdle())
+        return requireNotNull(database.syncTextDao().task(task.taskId)).also {
+            assertEquals(GenerationTaskState.NeedsAttention.name, it.state)
+        }
     }
 
     @Test
@@ -1957,7 +2092,9 @@ private class MemoryCredentialStore : CredentialStore {
 }
 
 private class MemoryRawResponseStore : RawResponseStore {
-    private val bytes = mutableMapOf<String, ByteArray>()
+    private val bytes = ConcurrentHashMap<String, ByteArray>()
+
+    override suspend fun read(fileName: String): ByteArray = bytes[fileName] ?: throw IOException("Response missing")
 
     override suspend fun write(fileName: String, bytes: ByteArray): String {
         this.bytes[fileName] = bytes

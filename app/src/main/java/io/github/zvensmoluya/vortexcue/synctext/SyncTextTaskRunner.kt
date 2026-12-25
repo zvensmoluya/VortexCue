@@ -696,6 +696,8 @@ class SyncTextTaskRunner(
                     plan.copy(windowId = "${attempt.attemptId}-${plan.windowId}").toEntity(attempt.attemptId)
                 }
             dao.upsertAsrWindows(entities)
+        } else if (attempt.asrProfile == AsrProfile.OpenRouterScribeV3V1.name) {
+            entities = recoverScribeWindows(task, attempt, snapshot.sourceLanguage, durationMs, entities)
         }
         val roots = entities.filter { it.parentWindowId == null }.sortedBy(AsrWindowEntity::ownedStartMs)
         val publicationMutex = Mutex()
@@ -805,6 +807,130 @@ class SyncTextTaskRunner(
             ?: transcripts.mapNotNull(WindowTranscript::language).groupingBy { it.lowercase() }.eachCount()
                 .maxByOrNull { it.value }?.key
 
+    // Validate retained responses before launching parallel uploads. A bad response must not
+    // start a second paid window just because the user continued the same task.
+    private suspend fun recoverScribeWindows(
+        task: GenerationTaskEntity,
+        attempt: GenerationAttemptEntity,
+        sourceLanguage: String?,
+        durationMs: Long,
+        windows: List<AsrWindowEntity>,
+    ): List<AsrWindowEntity> {
+        // Rows are ordered by sequence. Never search past a newer request for the same window.
+        val latest = dao.requestAttempts(attempt.attemptId)
+            .filter { it.stage == GenerationStage.RecognizingSpeech.name && it.workUnitKind == AsrWorkUnitKind }
+            .associateBy { it.workUnitId }
+        var recovered = false
+        for (window in windows) {
+            if (window.state == CompletedState || window.state == SplitState) continue
+            val request = latest[window.windowId] ?: continue
+            if (request.provider != attempt.asrProfile || request.httpStatus !in 200..299 ||
+                request.errorCategory != GenerationErrorCategory.Timeline.name ||
+                (request.retainUntilMs ?: 0L) <= nowMs()
+            ) continue
+            val file = request.rawResponseFileName ?: continue
+            ensureRunnable(task.taskId)
+            val started = elapsedRealtimeMs()
+            if (file != "${request.requestAttemptId}.json") {
+                throw CheckpointIntegrityException("Stored ASR response reference does not match its request")
+            }
+            val raw = try {
+                rawResponses.read(file)
+            } catch (_: IOException) {
+                throw CheckpointIntegrityException("Stored ASR response cannot be read")
+            }
+            if (request.responseBytes != raw.size.toLong()) {
+                throw CheckpointIntegrityException("Stored ASR response size does not match its request")
+            }
+            val plan = window.toPlan(durationMs)
+            val result = try {
+                parseStoredScribeResponse(raw, plan, sourceLanguage)
+            } catch (error: AsrException) {
+                fillMissingAsrUsage(request, error.usage)
+                if (error.category == GenerationErrorCategory.InvalidResponse) {
+                    throw CheckpointIntegrityException("Stored ASR response is invalid")
+                }
+                throw error
+            }
+            fillMissingAsrUsage(request, result.usage)
+            ensureRunnable(task.taskId)
+            commitAsrWindow(task, attempt, window, plan, result, started, recovered = true)
+            recovered = true
+        }
+        return if (recovered) dao.asrWindows(attempt.attemptId) else windows
+    }
+
+    private suspend fun fillMissingAsrUsage(request: RequestAttemptEntity, usage: UsageRecord) {
+        // Preserve the failed network attempt, including its sequence, status and retention deadline.
+        dao.fillMissingRequestUsage(
+            request.requestAttemptId, usage.inputTokens, usage.outputTokens, usage.totalTokens, usage.costUsd,
+        )
+    }
+
+    private suspend fun commitAsrWindow(
+        task: GenerationTaskEntity,
+        attempt: GenerationAttemptEntity,
+        entity: AsrWindowEntity,
+        plan: AsrWindowPlan,
+        result: AsrWindowResult,
+        workUnitStartedElapsedMs: Long,
+        recovered: Boolean = false,
+    ): WindowTranscript {
+        val cues =
+            when (AsrProfile.fromStoredValue(attempt.asrProfile).timelineStrategy) {
+                AsrTimelineStrategy.Segment ->
+                    if (plan.plannerVersion == FixedAsrWindowPlanner.LegacyPlannerVersion) {
+                        AsrTimelineMerger.mergeSegments(result.segments)
+                    } else {
+                        AsrTimelineMerger.segmentsToCues(result.segments)
+                    }
+                AsrTimelineStrategy.Word -> AsrTimelineMerger.wordsToCues(result.segments)
+            }
+        val timeline = CanonicalTextNormalizer.normalizeAsrWorkUnit(cues)
+        val checkpoint = textStorage.publishTimelineArtifact(TextArtifactKind.AsrWorkUnitOutput, timeline)
+        database.withWriteTransaction {
+            textStorage.registerArtifact(checkpoint)
+            dao.upsertAsrWindow(
+                entity.copy(
+                    state = CompletedState,
+                    transcriptArtifactId = checkpoint.artifactId,
+                    transcriptSha256 = checkpoint.payloadSha256,
+                    cueCount = checkpoint.cueCount,
+                    errorMessage = null,
+                    detectedLanguage = result.detectedLanguage,
+                    inputTokens = result.usage.inputTokens,
+                    outputTokens = result.usage.outputTokens,
+                    totalTokens = result.usage.totalTokens,
+                    costUsd = result.usage.costUsd,
+                ),
+            )
+        }
+        runtimeStatus.updateWorkUnit(
+            taskId = task.taskId,
+            phase = GenerationRuntimePhase.Completed,
+            workUnitKind = GenerationWorkUnitKind.AsrWindow,
+            workUnitId = entity.windowId,
+        )
+        diagnostics.record(
+            SyncTextDiagnosticEventType.WorkUnitLifecycle,
+            taskId = task.taskId,
+            attemptId = attempt.attemptId,
+            workUnitKind = AsrWorkUnitKind,
+            workUnitId = entity.windowId,
+            stage = GenerationStage.RecognizingSpeech.name,
+            outcome = if (recovered) "RecoveredFromResponse" else "Completed",
+            valueMs = (elapsedRealtimeMs() - workUnitStartedElapsedMs).coerceAtLeast(0L),
+            valueBytes = entity.encodedBytes,
+        )
+        return WindowTranscript(
+            plan = plan,
+            cues = timeline.toSubtitleCues(),
+            language = result.detectedLanguage,
+            usage = result.usage,
+            artifactId = checkpoint.artifactId,
+        )
+    }
+
     private suspend fun processAsrWindowTree(
         task: GenerationTaskEntity,
         snapshot: GenerationTaskSnapshotEntity,
@@ -816,7 +942,8 @@ class SyncTextTaskRunner(
     ): List<WindowTranscript> {
         ensureRunnable(task.taskId)
         val plan = entity.toPlan(mediaDurationMs)
-        if (entity.state == CompletedState && entity.transcriptArtifactId != null) {
+        if (entity.state == CompletedState) {
+            if (entity.transcriptArtifactId == null) throw CheckpointIntegrityException("ASR checkpoint is missing")
             diagnostics.record(
                 SyncTextDiagnosticEventType.WorkUnitLifecycle,
                 taskId = task.taskId,
@@ -904,60 +1031,9 @@ class SyncTextTaskRunner(
                         finishedAtMs = nowMs(),
                         durationMs = (elapsedRealtimeMs() - startedElapsedMs).coerceAtLeast(0L),
                     )
-                    val cues =
-                        when (AsrProfile.fromStoredValue(attempt.asrProfile).timelineStrategy) {
-                            AsrTimelineStrategy.Segment ->
-                                if (plan.plannerVersion == FixedAsrWindowPlanner.LegacyPlannerVersion) {
-                                    AsrTimelineMerger.mergeSegments(result.segments)
-                                } else {
-                                    AsrTimelineMerger.segmentsToCues(result.segments)
-                                }
-                            AsrTimelineStrategy.Word -> AsrTimelineMerger.wordsToCues(result.segments)
-                        }
-                    val timeline = CanonicalTextNormalizer.normalizeAsrWorkUnit(cues)
-                    val checkpoint = textStorage.publishTimelineArtifact(TextArtifactKind.AsrWorkUnitOutput, timeline)
-                    database.withWriteTransaction {
-                        textStorage.registerArtifact(checkpoint)
-                        dao.upsertAsrWindow(
-                            entity.copy(
-                                state = CompletedState,
-                                encodedBytes = wav.length(),
-                                transcriptArtifactId = checkpoint.artifactId,
-                                transcriptSha256 = checkpoint.payloadSha256,
-                                cueCount = checkpoint.cueCount,
-                                errorMessage = null,
-                                detectedLanguage = result.detectedLanguage,
-                                inputTokens = result.usage.inputTokens,
-                                outputTokens = result.usage.outputTokens,
-                                totalTokens = result.usage.totalTokens,
-                                costUsd = result.usage.costUsd,
-                            ),
-                        )
-                    }
-                    runtimeStatus.updateWorkUnit(
-                        taskId = task.taskId,
-                        phase = GenerationRuntimePhase.Completed,
-                        workUnitKind = GenerationWorkUnitKind.AsrWindow,
-                        workUnitId = entity.windowId,
-                    )
-                    diagnostics.record(
-                        SyncTextDiagnosticEventType.WorkUnitLifecycle,
-                        taskId = task.taskId,
-                        attemptId = attempt.attemptId,
-                        workUnitKind = AsrWorkUnitKind,
-                        workUnitId = entity.windowId,
-                        stage = GenerationStage.RecognizingSpeech.name,
-                        outcome = "Completed",
-                        valueMs = (elapsedRealtimeMs() - workUnitStartedElapsedMs).coerceAtLeast(0L),
-                        valueBytes = wav.length(),
-                    )
                     return listOf(
-                        WindowTranscript(
-                            plan = plan,
-                            cues = timeline.toSubtitleCues(),
-                            language = result.detectedLanguage,
-                            usage = result.usage,
-                            artifactId = checkpoint.artifactId,
+                        commitAsrWindow(
+                            task, attempt, entity.copy(encodedBytes = wav.length()), plan, result, workUnitStartedElapsedMs,
                         ),
                     )
                 } catch (error: AsrException) {
@@ -1614,6 +1690,7 @@ class SyncTextTaskRunner(
         durationMs: Long,
     ) {
         val raw = result?.rawResponse ?: error?.rawResponse
+        val usage = result?.usage ?: error?.usage
         val requestAttemptId = newId()
         val rawFile = raw?.let { rawResponses.write("$requestAttemptId.json", it) }
         val timestamp = nowMs()
@@ -1635,10 +1712,10 @@ class SyncTextTaskRunner(
                     requestBytes = result?.requestBytes,
                     responseBytes = result?.responseBytes ?: raw?.size?.toLong(),
                     httpStatus = result?.httpStatus ?: error?.httpStatus,
-                    inputTokens = result?.usage?.inputTokens,
-                    outputTokens = result?.usage?.outputTokens,
-                    totalTokens = result?.usage?.totalTokens,
-                    costUsd = result?.usage?.costUsd,
+                    inputTokens = usage?.inputTokens,
+                    outputTokens = usage?.outputTokens,
+                    totalTokens = usage?.totalTokens,
+                    costUsd = usage?.costUsd,
                     rawResponseFileName = rawFile,
                     errorCategory = error?.category?.name,
                     errorMessage = error?.diagnosticDetails()?.take(600),

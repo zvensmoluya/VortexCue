@@ -2,12 +2,16 @@ package io.github.zvensmoluya.vortexcue.synctext
 
 import android.content.Context
 import android.util.AtomicFile
+import java.io.DataInputStream
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 interface RawResponseStore {
     suspend fun write(fileName: String, bytes: ByteArray): String
+
+    suspend fun read(fileName: String): ByteArray
 
     suspend fun delete(fileName: String)
 
@@ -35,6 +39,16 @@ class PrivateRawResponseStore(context: Context) : RawResponseStore {
             safeName
         }
 
+    override suspend fun read(fileName: String): ByteArray =
+        withContext(Dispatchers.IO) {
+            val file = File(directory, requireSafeFileName(fileName))
+            AtomicFile(file).openRead().use { input ->
+                val size = input.channel.size()
+                if (size !in 1L..MaxRawResponseBytes.toLong()) throw IOException("Invalid stored response size")
+                ByteArray(size.toInt()).also { DataInputStream(input).readFully(it) }
+            }
+        }
+
     override suspend fun delete(fileName: String) {
         withContext(Dispatchers.IO) { File(directory, requireSafeFileName(fileName)).delete() }
     }
@@ -49,7 +63,7 @@ class PrivateRawResponseStore(context: Context) : RawResponseStore {
     }
 
     private fun requireSafeFileName(value: String): String {
-        require(SafeFileName.matches(value)) { "Unsafe raw response file name" }
+        require(value != "." && value != ".." && SafeFileName.matches(value)) { "Unsafe raw response file name" }
         return value
     }
 

@@ -14,7 +14,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.longOrNull
+import okhttp3.Headers.Companion.headersOf
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -55,6 +55,7 @@ class AsrException(
     message: String,
     cause: Throwable? = null,
     val providerName: String? = null,
+    val usage: UsageRecord = UsageRecord(),
 ) : IOException(message, cause)
 
 interface AsrEngine {
@@ -66,8 +67,6 @@ class OpenRouterAsrEngine internal constructor(
     private val budget: EncodedAudioBudget,
     private val adapters: OpenRouterAsrAdapterRegistry = defaultOpenRouterAsrAdapterRegistry(),
 ) : AsrEngine {
-    private val json = Json { ignoreUnknownKeys = true; isLenient = false }
-
     override suspend fun transcribe(request: AsrRequest): AsrWindowResult {
         require(request.profile.provider == AsrProvider.OpenRouter) {
             "OpenRouter ASR engine cannot handle ${request.profile.provider} profiles"
@@ -113,33 +112,14 @@ class OpenRouterAsrEngine internal constructor(
                     throw asrTransportFailure(error)
                 }
             if (exchange.status !in 200..299) throw classifyFailure(exchange, request.apiKey)
-            val root = parseRoot(exchange)
-            val provider = root.reportedProvider(request.apiKey)
-            val parsed =
-                try {
-                    adapter.parseResponse(root, request.sourceLanguage)
-                } catch (error: AsrException) {
-                    throw error.withResponseContext(exchange, provider)
-                }
-            val windowSegments = AsrTimelineMerger.windowSegments(request.window, parsed.timeline)
-            return AsrWindowResult(
-                segments = windowSegments,
-                detectedLanguage = parsed.detectedLanguage,
-                usage = root.objectValue("usage").usage(),
-                rawResponse = exchange.body,
-                httpStatus = exchange.status,
-                requestBytes = exchange.requestBytes,
-                responseBytes = exchange.body.size.toLong(),
-                requestId = exchange.asrRequestId,
-                providerName = provider,
-            )
+            return exchange.parseOpenRouterAsrResponse(adapter, request.window, request.sourceLanguage, request.apiKey)
         } finally {
             permit.release()
         }
     }
 
     internal suspend fun classifyFailure(exchange: HttpExchange, apiKey: String): AsrException {
-        val root = runCatching { json.parseToJsonElement(exchange.body.toString(Charsets.UTF_8)).jsonObject }.getOrNull()
+        val root = runCatching { Json.parseToJsonElement(exchange.body.toString(Charsets.UTF_8)).jsonObject }.getOrNull()
         val message = extractError(root).replace(apiKey, "[redacted]").take(600)
         val temporary = exchange.status == 408 || exchange.status == 429 || exchange.status in 500..599
         if (temporary) budget.degradeToSerial()
@@ -162,22 +142,6 @@ class OpenRouterAsrEngine internal constructor(
             message = message,
         )
     }
-
-    private fun parseRoot(exchange: HttpExchange): JsonObject =
-        try {
-            json.parseToJsonElement(exchange.body.toString(Charsets.UTF_8)).jsonObject
-        } catch (error: Throwable) {
-            throw AsrException(
-                category = GenerationErrorCategory.InvalidResponse,
-                retryable = false,
-                shouldSplit = false,
-                httpStatus = exchange.status,
-                requestId = exchange.asrRequestId,
-                rawResponse = exchange.body,
-                message = "ASR response was not a JSON object",
-                cause = error,
-            )
-        }
 
     private fun extractError(root: JsonObject?): String =
         when (val error = root?.get("error")) {
@@ -218,6 +182,60 @@ class OpenRouterAsrEngine internal constructor(
     }
 }
 
+/** Replay only a retained successful HTTP response. Its original request metadata stays in Room. */
+internal fun parseStoredScribeResponse(
+    raw: ByteArray,
+    window: AsrWindowPlan,
+    sourceLanguage: String?,
+): AsrWindowResult =
+    HttpExchange(status = 200, headers = headersOf(), body = raw, endpoint = "", requestBytes = 0L)
+        .parseOpenRouterAsrResponse(OpenRouterScribeV3Adapter, window, sourceLanguage, apiKey = null)
+
+private fun HttpExchange.parseOpenRouterAsrResponse(
+    adapter: OpenRouterAsrAdapter,
+    window: AsrWindowPlan,
+    sourceLanguage: String?,
+    apiKey: String?,
+): AsrWindowResult {
+    var usage = UsageRecord()
+    var provider: String? = null
+    try {
+        val root = Json.parseToJsonElement(body.toString(Charsets.UTF_8)).jsonObject
+        // The provider may have charged for a successful response even if its timing is unusable.
+        usage = root.objectValue("usage").usage()
+        provider = apiKey?.let { root.reportedProvider(it) }
+        val parsed = adapter.parseResponse(root, sourceLanguage)
+        return AsrWindowResult(
+            segments = AsrTimelineMerger.windowSegments(window, parsed.timeline),
+            detectedLanguage = parsed.detectedLanguage,
+            usage = usage,
+            rawResponse = body,
+            httpStatus = status,
+            requestBytes = requestBytes,
+            responseBytes = body.size.toLong(),
+            requestId = asrRequestId,
+            providerName = provider,
+        )
+    } catch (error: AsrException) {
+        throw error.withResponseContext(this, provider, usage)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: RuntimeException) {
+        throw AsrException(
+            category = GenerationErrorCategory.InvalidResponse,
+            retryable = false,
+            shouldSplit = false,
+            httpStatus = status,
+            requestId = asrRequestId,
+            providerName = provider,
+            rawResponse = body,
+            usage = usage,
+            message = "ASR response could not be parsed",
+            cause = error,
+        )
+    }
+}
+
 internal fun isOfficialOpenRouterAsrEndpoint(endpoint: String): Boolean {
     val url = endpoint.trim().toHttpUrlOrNull() ?: return false
     return url.isHttps && url.host == "openrouter.ai" && url.port == 443 &&
@@ -242,7 +260,11 @@ internal fun asrTransportFailure(error: IOException) =
         cause = error,
     )
 
-internal fun AsrException.withResponseContext(exchange: HttpExchange, reportedProvider: String? = null) =
+internal fun AsrException.withResponseContext(
+    exchange: HttpExchange,
+    reportedProvider: String? = null,
+    reportedUsage: UsageRecord = usage,
+) =
     AsrException(
         category = category,
         retryable = retryable,
@@ -252,6 +274,7 @@ internal fun AsrException.withResponseContext(exchange: HttpExchange, reportedPr
         requestId = requestId ?: exchange.asrRequestId,
         providerName = providerName ?: reportedProvider,
         rawResponse = rawResponse ?: exchange.body,
+        usage = reportedUsage,
         message = message ?: "ASR response timeline was invalid",
         cause = this,
     )
@@ -369,12 +392,18 @@ private fun JsonObject.string(name: String): String? =
 private fun JsonObject.objectValue(name: String): JsonObject =
     get(name) as? JsonObject ?: JsonObject(emptyMap())
 
-private fun JsonObject.usage(): UsageRecord =
-    UsageRecord(
-        inputTokens = (get("input_tokens") as? JsonPrimitive)?.longOrNull,
-        outputTokens = (get("output_tokens") as? JsonPrimitive)?.longOrNull,
-        totalTokens = (get("total_tokens") as? JsonPrimitive)?.longOrNull,
+private fun JsonObject.usage(): UsageRecord {
+    fun tokens(name: String) = string(name)?.toLongOrNull()?.takeIf { it >= 0L }
+    return UsageRecord(
+        inputTokens = tokens("input_tokens"),
+        outputTokens = tokens("output_tokens"),
+        totalTokens = tokens("total_tokens"),
         costUsd =
-            listOf("cost", "total_cost", "cost_usd")
-                .firstNotNullOfOrNull { name -> (get(name) as? JsonPrimitive)?.contentOrNull },
+            listOf("cost", "total_cost", "cost_usd").firstNotNullOfOrNull { name ->
+                // Bound decimal expansion before the usage aggregator renders the sum as plain text.
+                string(name)?.takeIf { value ->
+                    value.length <= 64 && value.toBigDecimalOrNull()?.let { it.signum() >= 0 && it.scale() in -64..64 } == true
+                }
+            },
     )
+}

@@ -297,6 +297,19 @@ interface SyncTextDao {
     @Query("SELECT * FROM sync_text_request_attempt WHERE attempt_id = :attemptId ORDER BY sequence")
     suspend fun requestAttempts(attemptId: String): List<RequestAttemptEntity>
 
+    @Query(
+        "UPDATE sync_text_request_attempt SET input_tokens = COALESCE(input_tokens, :inputTokens), " +
+            "output_tokens = COALESCE(output_tokens, :outputTokens), total_tokens = COALESCE(total_tokens, :totalTokens), " +
+            "cost_usd = COALESCE(cost_usd, :costUsd) WHERE request_attempt_id = :requestId",
+    )
+    suspend fun fillMissingRequestUsage(
+        requestId: String,
+        inputTokens: Long?,
+        outputTokens: Long?,
+        totalTokens: Long?,
+        costUsd: String?,
+    )
+
     @Insert
     suspend fun insertDiagnosticEvent(entity: SyncTextDiagnosticEventEntity)
 
