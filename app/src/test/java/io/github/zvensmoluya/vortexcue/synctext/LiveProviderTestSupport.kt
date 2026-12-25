@@ -7,6 +7,7 @@ internal data class LiveProviderProbeConfig(
     val asrApiKey: String?,
     val asrEndpoint: String,
     val asrProfile: AsrProfile,
+    val asrOpenRouterRouting: OpenRouterRoutingPolicy,
     val translationApiKey: String?,
     val translationEndpoint: String?,
     val translationModel: String?,
@@ -32,13 +33,23 @@ internal data class LiveProviderProbeConfig(
             val asrProfile =
                 value("VORTEX_LIVE_ASR_PROFILE")?.let { AsrProfile.fromStoredValue(it) }
                     ?: AsrProfile.OpenRouterWhisperV1
+            val asrEndpoint = value("VORTEX_LIVE_ASR_ENDPOINT") ?: asrProfile.provider.defaultEndpoint
+            val routing = value("VORTEX_LIVE_ASR_PROVIDER")?.let { tag ->
+                require(asrProfile.provider == AsrProvider.OpenRouter && isOfficialOpenRouterAsrEndpoint(asrEndpoint)) {
+                    "VORTEX_LIVE_ASR_PROVIDER requires an official OpenRouter ASR endpoint and model"
+                }
+                OpenRouterRoutingPolicy(
+                    mode = OpenRouterRoutingMode.Provider,
+                    providerTag = tag,
+                    allowFallbacks = value("VORTEX_LIVE_ASR_ALLOW_FALLBACKS") == "1",
+                ).normalizedForAsr(asrProfile, asrEndpoint)
+            } ?: OpenRouterRoutingPolicy()
             return LiveProviderProbeConfig(
                 enabled = value("VORTEX_LIVE_TEST") == "1",
                 asrApiKey = value("VORTEX_LIVE_ASR_API_KEY"),
-                asrEndpoint =
-                    value("VORTEX_LIVE_ASR_ENDPOINT")
-                        ?: asrProfile.provider.defaultEndpoint,
+                asrEndpoint = asrEndpoint,
                 asrProfile = asrProfile,
+                asrOpenRouterRouting = routing,
                 translationApiKey = value("VORTEX_LIVE_TRANSLATION_API_KEY"),
                 translationEndpoint = value("VORTEX_LIVE_TRANSLATION_ENDPOINT"),
                 translationModel = value("VORTEX_LIVE_TRANSLATION_MODEL"),

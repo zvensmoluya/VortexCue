@@ -5,6 +5,7 @@ import androidx.room3.Room
 import androidx.room3.withWriteTransaction
 import androidx.room3.testing.MigrationTestHelper
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import androidx.sqlite.execSQL
 import io.github.zvensmoluya.vortexcue.synctext.GenerationRuntimePhase
 import io.github.zvensmoluya.vortexcue.synctext.GenerationRuntimeStatusWriter
 import java.io.File
@@ -783,6 +784,87 @@ class VortexDatabaseTest {
                     assertTrue("translation_openrouter_provider" in columns)
                     assertTrue("translation_openrouter_allow_fallbacks" in columns)
                 }
+            }
+        }
+    }
+
+    @Test
+    fun versionSixteenDefaultsAsrToAutomaticWithoutChangingTranslationOrRequestHistory() = runBlocking {
+        val helper =
+            MigrationTestHelper(
+                databasePath = temporaryFolder.root.resolve("migration-v16-v17.db").toPath(),
+                schemaDirectoryPath = File("schemas").toPath(),
+                driver = BundledSQLiteDriver(),
+                databaseClass = VortexDatabase::class,
+                databaseFactory = { VortexDatabase_Impl() },
+                autoMigrationSpecs = emptyList(),
+            )
+        helper.createDatabase(16).use { connection ->
+            connection.execSQL("INSERT INTO content VALUES ('content', 1, 0)")
+            connection.execSQL("INSERT INTO sync_text_credential VALUES ('key', 'ASR', 'Shared', '***', 1, 1)")
+            connection.execSQL(
+                """
+                INSERT INTO sync_text_scheme (
+                    scheme_id, name, asr_profile, asr_credential_id, asr_endpoint, translation_protocol,
+                    translation_openrouter_routing_mode, translation_openrouter_provider,
+                    translation_openrouter_allow_fallbacks, default_target_language, default_presentation_mode,
+                    is_default, created_at_ms, updated_at_ms
+                ) VALUES ('scheme', 'Default', 'OpenRouterWhisperV1', 'key', 'https://openrouter.ai/api/v1',
+                    'ChatCompletions', 'Provider', 'translator', 0, 'zh-CN', 'TargetOnly', 1, 1, 1)
+                """.trimIndent(),
+            )
+            connection.execSQL(
+                """
+                INSERT INTO generation_task (
+                    task_id, content_id, scheme_id, state, stage, queue_position, progress, waiting_for_network,
+                    paused, needs_attention, scheme_blocked, current_attempt_id, created_at_ms, updated_at_ms
+                ) VALUES ('task', 'content', 'scheme', 'Paused', 'RecognizingSpeech', 0, 0, 0, 1, 0, 0, 'attempt', 1, 1)
+                """.trimIndent(),
+            )
+            connection.execSQL(
+                """
+                INSERT INTO generation_attempt (
+                    attempt_id, task_id, ordinal, scheme_id, asr_profile, asr_credential_id, asr_endpoint,
+                    translation_protocol, translation_openrouter_routing_mode, translation_openrouter_provider,
+                    translation_openrouter_allow_fallbacks, policy_id, policy_version, policy_revision,
+                    system_prompt_sha256, request_schema_version, asr_window_ms, asr_overlap_ms,
+                    asr_max_encoded_bytes, state, created_at_ms
+                ) SELECT 'attempt', 'task', 0, scheme_id, asr_profile, asr_credential_id, asr_endpoint,
+                    translation_protocol, translation_openrouter_routing_mode, translation_openrouter_provider,
+                    translation_openrouter_allow_fallbacks, 'none', 1, 'v1', '', 1, 300000, 3000,
+                    25000000, 'Paused', 1 FROM sync_text_scheme
+                """.trimIndent(),
+            )
+            connection.execSQL(
+                """
+                INSERT INTO sync_text_request_attempt (
+                    request_attempt_id, attempt_id, sequence, stage, provider, started_at_ms
+                ) VALUES ('request', 'attempt', 0, 'RecognizingSpeech', 'OpenRouterWhisperV1', 1)
+                """.trimIndent(),
+            )
+        }
+        helper.runMigrationsAndValidate(17, listOf(MIGRATION_16_17)).use { connection ->
+            listOf("sync_text_scheme", "generation_attempt").forEach { table ->
+                connection.prepare(
+                    """
+                    SELECT asr_openrouter_routing_mode, asr_openrouter_provider, asr_openrouter_allow_fallbacks,
+                        translation_openrouter_routing_mode, translation_openrouter_provider,
+                        translation_openrouter_allow_fallbacks FROM $table
+                    """.trimIndent(),
+                ).use { statement ->
+                    assertTrue(statement.step())
+                    assertEquals("Auto", statement.getText(0))
+                    assertTrue(statement.isNull(1))
+                    assertEquals(1L, statement.getLong(2))
+                    assertEquals("Provider", statement.getText(3))
+                    assertEquals("translator", statement.getText(4))
+                    assertEquals(0L, statement.getLong(5))
+                }
+            }
+            connection.prepare("SELECT provider, provider_name FROM sync_text_request_attempt").use { statement ->
+                assertTrue(statement.step())
+                assertEquals("OpenRouterWhisperV1", statement.getText(0))
+                assertTrue(statement.isNull(1))
             }
         }
     }

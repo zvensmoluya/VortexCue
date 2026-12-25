@@ -52,6 +52,7 @@ class SyncTextConnectionTester(
         profile: AsrProfile,
         endpoint: String,
         apiKey: String,
+        openRouterRouting: OpenRouterRoutingPolicy = OpenRouterRoutingPolicy(),
     ) {
         val probeFile = createAsrProbeFile()
         try {
@@ -64,6 +65,7 @@ class SyncTextConnectionTester(
                         window = AsrProbeWindow,
                         sourceLanguage = ProbeSourceLanguage,
                         endpoint = endpoint,
+                        openRouterRouting = openRouterRouting,
                     ),
                 )
             ensureUsableAsrProbe(result, result.segments.isNotEmpty())

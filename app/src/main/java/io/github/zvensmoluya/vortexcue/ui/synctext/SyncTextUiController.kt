@@ -49,6 +49,7 @@ private const val ConnectionTestMinimumVisibleMillis = 500L
 data class SyncTextConfigDraft(
     val asrProfile: AsrProfile,
     val asrEndpoint: String,
+    val asrOpenRouterRouting: OpenRouterRoutingPolicy,
     val asrCredentialId: String?,
     val asrSecret: String?,
     val translationProtocol: TranslationProtocol,
@@ -90,6 +91,13 @@ data class SyncTextLaunchUiState(
     val kind: SyncTextLaunchKind,
 )
 
+data class AsrProviderList(
+    val profile: AsrProfile,
+    val providers: List<OpenRouterProviderOption> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+)
+
 data class SyncTextUiState(
     val config: SyncTextConfig? = null,
     val credentials: List<CredentialMetadata> = emptyList(),
@@ -104,6 +112,7 @@ data class SyncTextUiState(
     val availableOpenRouterProviders: List<OpenRouterProviderOption> = emptyList(),
     val loadingOpenRouterProviders: Boolean = false,
     val openRouterProvidersError: String? = null,
+    val asrProviderList: AsrProviderList? = null,
     val translationConnectionTest: ConnectionTestUiState = ConnectionTestUiState(),
     val asrConnectionTest: ConnectionTestUiState = ConnectionTestUiState(),
     val configSaving: Boolean = false,
@@ -145,6 +154,8 @@ sealed interface SyncTextAction {
         val apiKey: String?,
     ) : SyncTextAction
 
+    data class DiscoverOpenRouterAsrProviders(val profile: AsrProfile) : SyncTextAction
+
     data class TestTranslationConnection(
         val protocol: TranslationProtocol,
         val endpoint: String,
@@ -159,6 +170,7 @@ sealed interface SyncTextAction {
     data class TestAsrConnection(
         val profile: AsrProfile,
         val endpoint: String,
+        val openRouterRouting: OpenRouterRoutingPolicy,
         val credentialId: String?,
         val apiKey: String?,
         val configurationFingerprint: String,
@@ -232,6 +244,34 @@ private data class ModelDiscoveryKey(
     val credentialFingerprint: String,
 )
 
+internal class AsrProviderDiscovery(
+    private val scope: CoroutineScope,
+    private val fetch: suspend (AsrProfile) -> List<OpenRouterProviderOption>,
+) {
+    private val current = MutableStateFlow<AsrProviderList?>(null)
+    val state: StateFlow<AsrProviderList?> = current
+    private var job: Job? = null
+
+    fun discover(profile: AsrProfile) {
+        val pending = AsrProviderList(profile, loading = true)
+        if (current.value == pending) return
+        job?.cancel()
+        current.value = pending
+        job = scope.launch {
+            val result =
+                try {
+                    AsrProviderList(profile, providers = fetch(profile))
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    AsrProviderList(profile, error = "无法获取这个模型的提供商")
+                }
+            // Even a non-cancellable response must belong to this exact request (A -> B -> A).
+            current.update { if (it === pending) result else it }
+        }
+    }
+}
+
 class SyncTextUiController(
     private val repository: SyncTextRepository,
     private val audio: AudioWindowExtractor,
@@ -249,6 +289,7 @@ class SyncTextUiController(
     private var modelDiscoveryCacheKey: ModelDiscoveryKey? = null
     private var modelDiscoveryInFlightKey: ModelDiscoveryKey? = null
     private var providerDiscoveryJob: Job? = null
+    private val asrProviderDiscovery = AsrProviderDiscovery(scope, repository::discoverOpenRouterAsrProviders)
 
     val state: StateFlow<SyncTextUiState> =
         combine(
@@ -256,7 +297,8 @@ class SyncTextUiController(
             repository.credentialMetadata,
             repository.tasks,
             overlay,
-        ) { config, credentials, tasks, local ->
+            asrProviderDiscovery.state,
+        ) { config, credentials, tasks, local, asrProviders ->
             SyncTextUiState(
                 config = config,
                 credentials = credentials,
@@ -271,6 +313,7 @@ class SyncTextUiController(
                 availableOpenRouterProviders = local.availableOpenRouterProviders,
                 loadingOpenRouterProviders = local.loadingOpenRouterProviders,
                 openRouterProvidersError = local.openRouterProvidersError,
+                asrProviderList = asrProviders,
                 translationConnectionTest = local.translationConnectionTest,
                 asrConnectionTest = local.asrConnectionTest,
                 configSaving = local.configSaving,
@@ -320,6 +363,8 @@ class SyncTextUiController(
                     credentialId = action.credentialId,
                     apiKey = action.apiKey,
                 )
+            is SyncTextAction.DiscoverOpenRouterAsrProviders ->
+                asrProviderDiscovery.discover(action.profile)
             is SyncTextAction.TestTranslationConnection ->
                 testTranslationConnection(
                     protocol = action.protocol,
@@ -335,6 +380,7 @@ class SyncTextUiController(
                 testAsrConnection(
                     profile = action.profile,
                     endpoint = action.endpoint,
+                    openRouterRouting = action.openRouterRouting,
                     credentialId = action.credentialId,
                     apiKey = action.apiKey,
                     configurationFingerprint = action.configurationFingerprint,
@@ -637,6 +683,7 @@ class SyncTextUiController(
     private fun testAsrConnection(
         profile: AsrProfile,
         endpoint: String,
+        openRouterRouting: OpenRouterRoutingPolicy,
         credentialId: String?,
         apiKey: String?,
         configurationFingerprint: String,
@@ -650,7 +697,7 @@ class SyncTextUiController(
         scope.launch {
             runCatching {
                 withMinimumConnectionTestDuration {
-                    repository.testAsrConnection(profile, endpoint, credentialId, apiKey)
+                    repository.testAsrConnection(profile, endpoint, credentialId, apiKey, openRouterRouting)
                 }
             }.onSuccess {
                 overlay.update {
@@ -1036,6 +1083,7 @@ private fun SyncTextConfigDraft.toConfig(configId: String?): SyncTextConfig =
         configId = configId.orEmpty(),
         asrEndpoint = asrEndpoint,
         asrProfile = asrProfile,
+        asrOpenRouterRouting = asrOpenRouterRouting,
         asrCredentialId = asrCredentialId.orEmpty(),
         translationProtocol = translationProtocol,
         translationEndpoint = translationEndpoint.takeIf { translationConfigured },

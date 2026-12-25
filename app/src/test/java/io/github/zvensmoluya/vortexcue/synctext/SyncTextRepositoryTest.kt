@@ -131,6 +131,79 @@ class SyncTextRepositoryTest {
     }
 
     @Test
+    fun `ASR and translation routes stay independent across config changes and attempts`() = runBlocking {
+        insertContentWithTextTrack()
+        repository.saveCredential("shared", "Shared", CredentialPurpose.Shared, "secret")
+        val asr = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "speech", allowFallbacks = false)
+        val translation = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "translator")
+        val config =
+            repository.saveConfig(
+                SyncTextConfig(
+                    configId = "",
+                    asrEndpoint = OpenRouterAsrEngine.OpenRouterBaseUrl,
+                    asrProfile = AsrProfile.OpenRouterWhisperV1,
+                    asrCredentialId = "shared",
+                    asrOpenRouterRouting = asr.copy(providerTag = " speech "),
+                    translationProtocol = TranslationProtocol.ChatCompletions,
+                    translationEndpoint = "https://openrouter.ai/api/v1",
+                    translationModel = "model",
+                    translationCredentialId = "shared",
+                    openRouterRouting = translation,
+                    targetLanguage = "zh-CN",
+                    presentationMode = TextPresentationMode.TargetOnly,
+                ),
+            )
+        assertEquals(asr, repository.loadConfig()?.asrOpenRouterRouting)
+        assertEquals(translation, repository.loadConfig()?.openRouterRouting)
+        val task =
+            repository.submit(
+                GenerationRequest(ContentId, GenerationInput.AudioTrack(), GenerationOutput.SourceOnly, config.configId),
+            )
+        val updated = repository.saveConfig(config.copy(asrEndpoint = "https://proxy.example/api/v1"))
+        assertEquals(OpenRouterRoutingPolicy(), updated.asrOpenRouterRouting)
+        assertEquals(translation, updated.openRouterRouting)
+        val original = requireNotNull(repository.currentAttempt(task.taskId))
+        assertEquals(asr, original.asrOpenRouterRouting())
+        assertEquals("translator", original.translationOpenRouterProvider)
+        assertTrue(original.translationOpenRouterAllowFallbacks)
+
+        repository.changeScheme(task.taskId, updated.configId)
+        assertEquals(OpenRouterRoutingPolicy(), repository.currentAttempt(task.taskId)?.asrOpenRouterRouting())
+        assertEquals(asr, database.syncTextDao().attempt(original.attemptId)?.asrOpenRouterRouting())
+    }
+
+    @Test
+    fun `ASR only keeps a valid named provider on official OpenRouter transcription endpoints`() = runBlocking {
+        repository.saveCredential("asr", "ASR", CredentialPurpose.Asr, "secret")
+        val route = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "speech", allowFallbacks = false)
+        val scheme =
+            repository.createScheme(
+                name = "Speech",
+                asrProfile = AsrProfile.OpenRouterWhisperV1,
+                asrEndpoint = OpenRouterAsrEngine.OpenRouterTranscriptionUrl,
+                asrCredentialId = "asr",
+                asrOpenRouterRouting = route,
+            )
+        assertEquals(route, scheme.asrOpenRouterRouting)
+        for (tag in listOf(null, " ", "bad tag", "a".repeat(129))) {
+            val invalid = scheme.copy(asrOpenRouterRouting = route.copy(providerTag = tag))
+            assertTrue(runCatching { repository.saveScheme(invalid) }.exceptionOrNull() is IllegalArgumentException)
+        }
+        val draft = requireNotNull(repository.loadConfig()).copy(asrOpenRouterRouting = route.copy(providerTag = null))
+        assertTrue(runCatching { repository.saveConfigWithSecrets(draft, "replacement", null) }.isFailure)
+        assertEquals("secret", credentials.get("asr"))
+        for (mode in listOf(OpenRouterRoutingMode.Auto, OpenRouterRoutingMode.Price, OpenRouterRoutingMode.Throughput)) {
+            val saved = repository.saveScheme(scheme.copy(asrOpenRouterRouting = route.copy(mode = mode)))
+            assertEquals(OpenRouterRoutingPolicy(), saved.asrOpenRouterRouting)
+        }
+        val direct =
+            repository.saveScheme(
+                scheme.copy(asrProfile = AsrProfile.OpenAiWhisperV1, asrEndpoint = AsrProvider.OpenAi.defaultEndpoint),
+            )
+        assertEquals(OpenRouterRoutingPolicy(), direct.asrOpenRouterRouting)
+    }
+
+    @Test
     fun `saving a draft with blank secrets preserves the existing credential`() = runBlocking {
         repository.saveCredential("shared", "Shared", CredentialPurpose.Shared, "old-secret")
         val config =
@@ -805,11 +878,13 @@ class SyncTextTaskRunnerRecoveryTest {
     fun `runner publishes contiguous prefix and resumes only missing asr window`() = runBlocking {
         insertAudioContent(durationMs = 700_000L)
         repository.saveCredential("asr", "ASR", CredentialPurpose.Asr, "secret")
+        val route = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "speech", allowFallbacks = false)
         val scheme =
             repository.createScheme(
                 name = "ASR",
                 asrProfile = AsrProfile.OpenRouterWhisperV1,
                 asrCredentialId = "asr",
+                asrOpenRouterRouting = route,
                 isDefault = true,
             )
         val task =
@@ -835,6 +910,7 @@ class SyncTextTaskRunnerRecoveryTest {
         assertEquals(1, engine.calls(1))
         assertEquals(1, engine.calls(2))
 
+        repository.saveScheme(scheme.copy(asrOpenRouterRouting = OpenRouterRoutingPolicy()))
         repository.resumeTask(task.taskId)
         assertTrue(runner.runUntilIdle())
         val completedTask = requireNotNull(database.syncTextDao().task(task.taskId))
@@ -846,6 +922,10 @@ class SyncTextTaskRunnerRecoveryTest {
         assertEquals(1, engine.calls(0))
         assertEquals(2, engine.calls(1))
         assertEquals(1, engine.calls(2))
+        assertEquals(setOf(route), engine.routes)
+        val requests = database.syncTextDao().requestAttempts(completedTask.currentAttemptId)
+        assertEquals(3, requests.count { it.providerName == "Speech Provider" })
+        assertNull(requests.single { it.errorCategory != null }.providerName)
     }
 
     @Test
@@ -1525,8 +1605,10 @@ private class NetworkDroppingAsrEngine(
 private class RecoveringAsrEngine : AsrEngine {
     private val callCounts = ConcurrentHashMap<Int, Int>()
     private val secondRootStarted = CompletableDeferred<Unit>()
+    val routes = ConcurrentHashMap.newKeySet<OpenRouterRoutingPolicy>()
 
     override suspend fun transcribe(request: AsrRequest): AsrWindowResult {
+        routes.add(request.openRouterRouting)
         val ordinal = request.window.ordinal
         val count = callCounts.merge(ordinal, 1, Int::plus) ?: 1
         if (ordinal == 2) secondRootStarted.complete(Unit)
@@ -1555,6 +1637,7 @@ private class RecoveringAsrEngine : AsrEngine {
             requestBytes = 1L,
             responseBytes = 1L,
             requestId = null,
+            providerName = "Speech Provider",
         )
     }
 

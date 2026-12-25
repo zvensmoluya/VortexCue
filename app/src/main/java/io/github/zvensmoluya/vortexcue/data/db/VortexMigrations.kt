@@ -380,3 +380,19 @@ internal val MIGRATION_15_16 =
             }
         }
     }
+
+internal val MIGRATION_16_17 =
+    object : Migration(16, 17) {
+        override suspend fun migrate(connection: SQLiteConnection) {
+            listOf("sync_text_scheme", "generation_attempt").forEach { table ->
+                connection.execSQL(
+                    "ALTER TABLE `$table` ADD COLUMN `asr_openrouter_routing_mode` TEXT NOT NULL DEFAULT 'Auto'",
+                )
+                connection.execSQL("ALTER TABLE `$table` ADD COLUMN `asr_openrouter_provider` TEXT")
+                connection.execSQL(
+                    "ALTER TABLE `$table` ADD COLUMN `asr_openrouter_allow_fallbacks` INTEGER NOT NULL DEFAULT 1",
+                )
+            }
+            connection.execSQL("ALTER TABLE `sync_text_request_attempt` ADD COLUMN `provider_name` TEXT")
+        }
+    }

@@ -60,6 +60,7 @@ class LiveMediaPipelineTest {
                         window = window,
                         sourceLanguage = config.mediaSourceLanguage,
                         endpoint = config.asrEndpoint,
+                        openRouterRouting = config.asrOpenRouterRouting,
                     ),
                 )
             }
@@ -223,6 +224,9 @@ class LiveMediaPipelineTest {
                 appendLine()
                 appendLine("- Excerpt: ${decimal(config.mediaStartSeconds)}s + ${decimal(config.mediaDurationSeconds)}s")
                 appendLine("- ASR profile: ${config.asrProfile}")
+                config.asrOpenRouterRouting.providerTag?.let { tag ->
+                    appendLine("- Requested provider: $tag (fallbacks: ${config.asrOpenRouterRouting.allowFallbacks})")
+                }
                 appendLine("- ASR windows: ${windows.size}")
                 appendLine("- Detected language: ${asrResults.mapNotNull(AsrWindowResult::detectedLanguage).distinct().joinToString().ifEmpty { "unknown" }}")
                 appendLine("- Source cues: ${sourceCues.size}")
@@ -241,6 +245,7 @@ class LiveMediaPipelineTest {
                             timestamp(window.ownedEndMs),
                     )
                     appendLine()
+                    result.providerName?.let { appendLine("- Reported provider: $it") }
                     result.segments.forEach { segment ->
                         appendLine(
                             "- ${timestamp(segment.startMs)} - ${timestamp(segment.endMs)}: " +

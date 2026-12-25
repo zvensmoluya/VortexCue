@@ -170,6 +170,9 @@ class SyncTextRepository(
         return catalog.fetchOpenRouterProviders(endpoint, model, resolvedKey)
     }
 
+    suspend fun discoverOpenRouterAsrProviders(profile: AsrProfile): List<OpenRouterProviderOption> =
+        modelCatalog?.fetchOpenRouterAsrProviders(profile).orEmpty()
+
     suspend fun testTranslationConnection(
         protocol: TranslationProtocol,
         endpoint: String,
@@ -202,10 +205,11 @@ class SyncTextRepository(
         endpoint: String,
         credentialId: String?,
         apiKey: String? = null,
+        openRouterRouting: OpenRouterRoutingPolicy = OpenRouterRoutingPolicy(),
     ) {
         val tester = requireNotNull(connectionTester) { "ASR connection test is unavailable" }
         val resolvedKey = validatedApiKey(apiKey?.takeIf(String::isNotBlank) ?: credentials.get(requireNotNull(credentialId)))
-        tester.testAsr(profile, endpoint, resolvedKey)
+        tester.testAsr(profile, endpoint, resolvedKey, openRouterRouting.normalizedForAsr(profile, endpoint))
     }
 
     suspend fun saveConfigWithSecrets(
@@ -213,6 +217,7 @@ class SyncTextRepository(
         asrSecret: String?,
         translationSecret: String?,
     ): SyncTextConfig {
+        val asrRouting = config.asrOpenRouterRouting.normalizedForAsr(config.asrProfile, config.asrEndpoint)
         val normalizedAsrSecret = asrSecret?.trim()?.takeIf(String::isNotBlank)?.let(::validatedApiKey)
         val normalizedTranslationSecret = translationSecret?.trim()?.takeIf(String::isNotBlank)?.let(::validatedApiKey)
         val sharedCredentialId =
@@ -268,6 +273,7 @@ class SyncTextRepository(
         return saveConfig(
             config.copy(
                 asrCredentialId = asrCredentialId,
+                asrOpenRouterRouting = asrRouting,
                 translationCredentialId = translationCredentialId,
             ),
         )
@@ -286,6 +292,7 @@ class SyncTextRepository(
                 name = "默认配置",
                 asrProfile = config.asrProfile,
                 asrEndpoint = config.asrEndpoint,
+                asrOpenRouterRouting = config.asrOpenRouterRouting,
                 asrCredentialId = config.asrCredentialId,
                 translationProtocol = config.translationProtocol,
                 translationEndpoint = config.translationEndpoint,
@@ -303,6 +310,7 @@ class SyncTextRepository(
                 name = "默认配置",
                 asrProfile = config.asrProfile,
                 asrEndpoint = config.asrEndpoint,
+                asrOpenRouterRouting = config.asrOpenRouterRouting,
                 asrCredentialId = config.asrCredentialId,
                 translationProtocol = config.translationProtocol,
                 translationEndpoint = config.translationEndpoint,
@@ -458,6 +466,7 @@ class SyncTextRepository(
         defaultTargetLanguage: String = DefaultProbeTargetLanguage,
         defaultPresentationMode: TextPresentationMode = TextPresentationMode.TargetOnly,
         isDefault: Boolean = false,
+        asrOpenRouterRouting: OpenRouterRoutingPolicy = OpenRouterRoutingPolicy(),
     ): SyncTextScheme =
         saveScheme(
             SyncTextScheme(
@@ -465,6 +474,7 @@ class SyncTextRepository(
                 name = name,
                 asrProfile = asrProfile,
                 asrEndpoint = asrEndpoint,
+                asrOpenRouterRouting = asrOpenRouterRouting,
                 asrCredentialId = asrCredentialId,
                 translationProtocol = translationProtocol,
                 translationEndpoint = translationEndpoint,
@@ -1509,6 +1519,9 @@ class SyncTextRepository(
             schemeId = schemeId,
             asrProfile = asrProfile,
             asrEndpoint = asrEndpoint,
+            asrOpenRouterRoutingMode = asrOpenRouterRoutingMode,
+            asrOpenRouterProvider = asrOpenRouterProvider,
+            asrOpenRouterAllowFallbacks = asrOpenRouterAllowFallbacks,
             asrCredentialId = asrCredentialId,
             translationProtocol = translationProtocol,
             translationEndpoint = translationEndpoint,
@@ -1564,6 +1577,7 @@ class SyncTextRepository(
         return copy(
             name = name.trim().also { require(it.isNotBlank()) },
             asrEndpoint = normalizedAsrEndpoint,
+            asrOpenRouterRouting = asrOpenRouterRouting.normalizedForAsr(asrProfile, normalizedAsrEndpoint),
             translationEndpoint = endpoint,
             translationUserAgent = userAgent,
             translationModel = model,
@@ -1607,12 +1621,25 @@ class SyncTextRepository(
     }
 }
 
+internal fun GenerationAttemptEntity.asrOpenRouterRouting(): OpenRouterRoutingPolicy =
+    OpenRouterRoutingPolicy(
+        mode = asrOpenRouterRoutingMode.enumValueOr(OpenRouterRoutingMode.Auto),
+        providerTag = asrOpenRouterProvider,
+        allowFallbacks = asrOpenRouterAllowFallbacks,
+    )
+
 private fun SyncTextSchemeEntity.toDomain() =
     SyncTextScheme(
         schemeId = schemeId,
         name = name,
         asrProfile = AsrProfile.fromStoredValue(asrProfile),
         asrEndpoint = asrEndpoint,
+        asrOpenRouterRouting =
+            OpenRouterRoutingPolicy(
+                mode = asrOpenRouterRoutingMode.enumValueOr(OpenRouterRoutingMode.Auto),
+                providerTag = asrOpenRouterProvider,
+                allowFallbacks = asrOpenRouterAllowFallbacks,
+            ),
         asrCredentialId = asrCredentialId,
         translationProtocol = translationProtocol.enumValueOr(TranslationProtocol.Responses),
         translationEndpoint = translationEndpoint,
@@ -1638,6 +1665,7 @@ private fun SyncTextScheme.toConfig() =
         configId = schemeId,
         asrEndpoint = asrEndpoint,
         asrProfile = asrProfile,
+        asrOpenRouterRouting = asrOpenRouterRouting,
         asrCredentialId = asrCredentialId,
         translationProtocol = translationProtocol,
         translationEndpoint = translationEndpoint,
@@ -1682,6 +1710,9 @@ private fun SyncTextScheme.toEntity() =
         name = name,
         asrProfile = asrProfile.name,
         asrEndpoint = asrEndpoint,
+        asrOpenRouterRoutingMode = asrOpenRouterRouting.mode.name,
+        asrOpenRouterProvider = asrOpenRouterRouting.providerTag,
+        asrOpenRouterAllowFallbacks = asrOpenRouterRouting.allowFallbacks,
         asrCredentialId = asrCredentialId,
         translationProtocol = translationProtocol.name,
         translationEndpoint = translationEndpoint,

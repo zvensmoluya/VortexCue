@@ -53,6 +53,7 @@ class LiveProviderSmokeTest {
                     profile = config.asrProfile,
                     endpoint = config.asrEndpoint,
                     apiKey = apiKey,
+                    openRouterRouting = config.asrOpenRouterRouting,
                 )
             }
             config.translationApiKey?.let { apiKey ->

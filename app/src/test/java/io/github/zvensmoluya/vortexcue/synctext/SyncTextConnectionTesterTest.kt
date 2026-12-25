@@ -93,15 +93,18 @@ class SyncTextConnectionTesterTest {
             }
         val tester = connectionTester(asr = asr, createProbeFile = { probeFile })
 
+        val routing = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "deepinfra/us", false)
         tester.testAsr(
             profile = AsrProfile.OpenRouterQwen3Asr17BV1,
             endpoint = "https://openrouter.ai/api/v1",
             apiKey = "asr-key",
+            openRouterRouting = routing,
         )
 
         assertNotNull(received)
         val request = requireNotNull(received)
         assertEquals(AsrProfile.OpenRouterQwen3Asr17BV1, request.profile)
+        assertEquals(routing, request.openRouterRouting)
         assertEquals("https://openrouter.ai/api/v1", request.endpoint)
         assertEquals("asr-key", request.apiKey)
         assertEquals("en", request.sourceLanguage)

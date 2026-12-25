@@ -6,6 +6,8 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -27,9 +29,17 @@ import io.github.zvensmoluya.vortexcue.synctext.AsrProfile
 import io.github.zvensmoluya.vortexcue.synctext.CredentialMetadata
 import io.github.zvensmoluya.vortexcue.synctext.CredentialPurpose
 import io.github.zvensmoluya.vortexcue.synctext.DiscoveredTranslationModel
+import io.github.zvensmoluya.vortexcue.synctext.OpenRouterProviderOption
+import io.github.zvensmoluya.vortexcue.synctext.OpenRouterRoutingMode
+import io.github.zvensmoluya.vortexcue.synctext.OpenRouterRoutingPolicy
+import io.github.zvensmoluya.vortexcue.synctext.SyncTextConfig
+import io.github.zvensmoluya.vortexcue.synctext.TextPresentationMode
+import io.github.zvensmoluya.vortexcue.synctext.TranslationProtocol
 import io.github.zvensmoluya.vortexcue.synctext.TranslationReasoningLevel
 import io.github.zvensmoluya.vortexcue.ui.theme.VortexCueTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -102,6 +112,146 @@ class SyncTextConfigPagerComposeTest {
             currentLabel = label
         }
     }
+
+    @Test
+    fun asrDiscoversOnlyOnPickerOpenAndTestsTheSelectedRouteIndependentlyOfTranslation() {
+        val config = routingConfig()
+        val actions = mutableListOf<SyncTextAction>()
+        var providers by mutableStateOf(
+            AsrProviderList(
+                AsrProfile.OpenRouterQwen3Asr17BV1,
+                listOf(OpenRouterProviderOption("old", "Old provider")),
+            ),
+        )
+        compose.setContent {
+            VortexCueTheme {
+                SyncTextConfigPage(
+                    state = SyncTextUiState(
+                        config = config,
+                        availableOpenRouterProviders = listOf(OpenRouterProviderOption("other", "Translation only")),
+                        asrProviderList = providers,
+                    ),
+                    onAction = { actions += it },
+                )
+            }
+        }
+        compose.onNodeWithTag("sync-text-config-tab-1").performClick()
+        val page = compose.onNodeWithTag("sync-text-asr-page")
+        val outsideTranslation = !hasAnyAncestor(hasTestTag("sync-text-translation-page"))
+        val connection = hasTestTag("connection-test-action")
+        val asrConnection = compose.onNode(connection and hasAnyAncestor(hasTestTag("sync-text-asr-page")))
+        page.performScrollToNode(hasText("自动选择"))
+        compose.onNodeWithText("自动选择").performClick()
+        compose.onNode(hasText("省钱优先") and outsideTranslation).assertDoesNotExist()
+        compose.onNode(hasText("速度优先") and outsideTranslation).assertDoesNotExist()
+        compose.onNode(hasText("指定提供商") and outsideTranslation).performClick()
+        page.performScrollToNode(connection)
+        asrConnection.assertIsNotEnabled()
+        compose.runOnIdle {
+            assertTrue(actions.none { it is SyncTextAction.DiscoverOpenRouterAsrProviders })
+            assertTrue(actions.filterIsInstance<SyncTextAction.SaveConfig>().all {
+                it.draft.asrOpenRouterRouting == OpenRouterRoutingPolicy()
+            })
+        }
+        page.performScrollToNode(hasText("选择提供商"))
+        compose.onNodeWithText("选择提供商").performClick()
+        compose.onNodeWithText("Old provider").assertDoesNotExist()
+        compose.onNodeWithText("Translation only").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(
+                config.asrProfile,
+                actions.filterIsInstance<SyncTextAction.DiscoverOpenRouterAsrProviders>().single().profile,
+            )
+            providers = AsrProviderList(config.asrProfile, listOf(OpenRouterProviderOption("test-tag", "Test provider")))
+        }
+        compose.onNodeWithText("Test provider").performClick()
+        page.performScrollToNode(connection)
+        asrConnection.assertIsEnabled().performClick()
+        page.performScrollToNode(hasText("切换其他提供商"))
+        compose.onNode(hasText("切换其他提供商") and outsideTranslation).performClick()
+        compose.onNodeWithText("停止任务").performClick()
+        page.performScrollToNode(connection)
+        asrConnection.performClick()
+        compose.runOnIdle {
+            val route = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "test-tag", allowFallbacks = false)
+            val tests = actions.filterIsInstance<SyncTextAction.TestAsrConnection>()
+            assertEquals(listOf(route.copy(allowFallbacks = true), route), tests.map { it.openRouterRouting })
+            assertNotEquals(tests.first().configurationFingerprint, tests.last().configurationFingerprint)
+            val saved = actions.filterIsInstance<SyncTextAction.SaveConfig>().last().draft
+            assertEquals(route, saved.asrOpenRouterRouting)
+            assertEquals(config.openRouterRouting, saved.openRouterRouting)
+        }
+    }
+
+    @Test
+    fun savedPinSurvivesMissingCatalogUntilChangingModelsResetsRoutingVisibly() {
+        val pinned = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "old-tag", allowFallbacks = false)
+        val config = routingConfig().copy(asrOpenRouterRouting = pinned)
+        var saved: SyncTextConfigDraft? = null
+        compose.setContent {
+            VortexCueTheme {
+                SyncTextConfigPage(
+                    state = SyncTextUiState(config = config),
+                    onAction = { if (it is SyncTextAction.SaveConfig) saved = it.draft },
+                )
+            }
+        }
+        compose.onNodeWithTag("sync-text-config-tab-1").performClick()
+        val page = compose.onNodeWithTag("sync-text-asr-page")
+        page.performScrollToNode(hasText("old-tag"))
+        compose.onNodeWithText("old-tag").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(pinned, saved?.asrOpenRouterRouting) }
+        page.performScrollToNode(hasText("Whisper large-v3"))
+        compose.onNodeWithText("Whisper large-v3").performClick()
+        compose.onNodeWithText("Voxtral Small 3.1（实验）").performClick()
+        compose.onNodeWithText("已更换识别模型，路由已恢复为自动选择").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(AsrProfile.OpenRouterVoxtralSmall31V1, saved?.asrProfile)
+            assertEquals(OpenRouterRoutingPolicy(), saved?.asrOpenRouterRouting)
+            assertEquals(config.openRouterRouting, saved?.openRouterRouting)
+        }
+    }
+
+    @Test
+    fun customAsrEndpointDoesNotOfferOrForwardOfficialRouting() {
+        val config = routingConfig().copy(
+            asrEndpoint = "https://gateway.example/v1",
+            asrOpenRouterRouting = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "old-tag"),
+        )
+        val actions = mutableListOf<SyncTextAction>()
+        compose.setContent {
+            VortexCueTheme {
+                SyncTextConfigPage(state = SyncTextUiState(config = config), onAction = { actions += it })
+            }
+        }
+        compose.onNodeWithTag("sync-text-config-tab-1").performClick()
+        val page = hasTestTag("sync-text-asr-page")
+        compose.onNode(hasText("OpenRouter 路由") and hasAnyAncestor(page)).assertDoesNotExist()
+        val connection = hasTestTag("connection-test-action")
+        compose.onNode(page).performScrollToNode(connection)
+        compose.onNode(connection and hasAnyAncestor(page)).performClick()
+        compose.runOnIdle {
+            val test = actions.filterIsInstance<SyncTextAction.TestAsrConnection>().single()
+            assertEquals(OpenRouterRoutingPolicy(), test.openRouterRouting)
+            val saved = actions.filterIsInstance<SyncTextAction.SaveConfig>().last().draft
+            assertEquals(OpenRouterRoutingPolicy(), saved.asrOpenRouterRouting)
+        }
+    }
+
+    private fun routingConfig() =
+        SyncTextConfig(
+            configId = "config",
+            asrEndpoint = "https://openrouter.ai/api/v1",
+            asrProfile = AsrProfile.OpenRouterWhisperV1,
+            asrCredentialId = "asr",
+            translationProtocol = TranslationProtocol.ChatCompletions,
+            translationEndpoint = "https://openrouter.ai/api/v1",
+            translationModel = "example/model",
+            openRouterRouting = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "translation-tag"),
+            translationCredentialId = "translation",
+            targetLanguage = "zh-CN",
+            presentationMode = TextPresentationMode.TargetOnly,
+        )
 
     @Test
     fun focusedTextInputKeepsHorizontalDragOnCurrentPage() {

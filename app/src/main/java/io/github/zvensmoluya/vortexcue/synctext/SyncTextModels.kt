@@ -138,6 +138,19 @@ data class OpenRouterRoutingPolicy(
     val allowFallbacks: Boolean = true,
 )
 
+internal fun OpenRouterRoutingPolicy.normalizedForAsr(profile: AsrProfile, endpoint: String): OpenRouterRoutingPolicy {
+    if (
+        mode != OpenRouterRoutingMode.Provider ||
+        profile.provider != AsrProvider.OpenRouter ||
+        !isOfficialOpenRouterAsrEndpoint(endpoint)
+    ) {
+        return OpenRouterRoutingPolicy()
+    }
+    val tag = providerTag?.trim()
+    require(tag != null && tag.isValidAsrProviderTag()) { "OpenRouter ASR provider is missing or invalid" }
+    return copy(providerTag = tag)
+}
+
 enum class TextPresentationMode {
     TargetOnly,
     SourceTarget,
@@ -176,6 +189,7 @@ data class SyncTextScheme(
     val createdAtMs: Long,
     val updatedAtMs: Long,
     val asrEndpoint: String = OpenRouterAsrEngine.OpenRouterBaseUrl,
+    val asrOpenRouterRouting: OpenRouterRoutingPolicy = OpenRouterRoutingPolicy(),
 )
 
 /** The product-facing single connection profile. Credential values stay in Keystore. */
@@ -193,6 +207,7 @@ data class SyncTextConfig(
     val targetLanguage: String,
     val presentationMode: TextPresentationMode,
     val translationUserAgent: String? = null,
+    val asrOpenRouterRouting: OpenRouterRoutingPolicy = OpenRouterRoutingPolicy(),
 )
 
 sealed interface GenerationInput {

@@ -87,6 +87,12 @@ data class SyncTextSchemeEntity(
     val updatedAtMs: Long,
     @ColumnInfo(name = "asr_endpoint")
     val asrEndpoint: String = "https://openrouter.ai/api/v1/audio/transcriptions",
+    @ColumnInfo(name = "asr_openrouter_routing_mode", defaultValue = "'Auto'")
+    val asrOpenRouterRoutingMode: String = "Auto",
+    @ColumnInfo(name = "asr_openrouter_provider")
+    val asrOpenRouterProvider: String? = null,
+    @ColumnInfo(name = "asr_openrouter_allow_fallbacks", defaultValue = "1")
+    val asrOpenRouterAllowFallbacks: Boolean = true,
 )
 
 @Entity(
@@ -312,6 +318,12 @@ data class GenerationAttemptEntity(
     val finishedAtMs: Long? = null,
     @ColumnInfo(name = "asr_endpoint")
     val asrEndpoint: String = "https://openrouter.ai/api/v1/audio/transcriptions",
+    @ColumnInfo(name = "asr_openrouter_routing_mode", defaultValue = "'Auto'")
+    val asrOpenRouterRoutingMode: String = "Auto",
+    @ColumnInfo(name = "asr_openrouter_provider")
+    val asrOpenRouterProvider: String? = null,
+    @ColumnInfo(name = "asr_openrouter_allow_fallbacks", defaultValue = "1")
+    val asrOpenRouterAllowFallbacks: Boolean = true,
 )
 
 @Entity(
@@ -598,6 +610,8 @@ data class RequestAttemptEntity(
     val durationMs: Long? = null,
     @ColumnInfo(name = "retain_until_ms")
     val retainUntilMs: Long?,
+    @ColumnInfo(name = "provider_name")
+    val providerName: String? = null,
 )
 
 @Entity(

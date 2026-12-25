@@ -114,6 +114,7 @@ import io.github.zvensmoluya.vortexcue.synctext.SyncTextConfig
 import io.github.zvensmoluya.vortexcue.synctext.TextPresentationMode
 import io.github.zvensmoluya.vortexcue.synctext.TranslationProtocol
 import io.github.zvensmoluya.vortexcue.synctext.TranslationReasoningLevel
+import io.github.zvensmoluya.vortexcue.synctext.isOfficialOpenRouterAsrEndpoint
 import io.github.zvensmoluya.vortexcue.synctext.isOfficialOpenRouterEndpoint
 import io.github.zvensmoluya.vortexcue.ui.theme.AppAccent
 import io.github.zvensmoluya.vortexcue.ui.theme.AppBackground
@@ -187,9 +188,16 @@ private data class TranslationPageDraft(
 private data class AsrPageDraft(
     val profile: AsrProfile,
     val endpoint: String,
+    val openRouterRouting: OpenRouterRoutingPolicy,
     val credentialId: String?,
     val secret: String,
-)
+) {
+    val supportsRouting = profile.provider == AsrProvider.OpenRouter && isOfficialOpenRouterAsrEndpoint(endpoint)
+
+    val effectiveRouting =
+        if (supportsRouting && openRouterRouting.mode == OpenRouterRoutingMode.Provider) openRouterRouting
+        else OpenRouterRoutingPolicy()
+}
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -226,6 +234,7 @@ internal fun SyncTextConfigPage(
             AsrPageDraft(
                 profile = existing?.asrProfile ?: AsrProfile.OpenRouterWhisperV1,
                 endpoint = existing?.asrEndpoint ?: AsrProfile.OpenRouterWhisperV1.provider.defaultEndpoint,
+                openRouterRouting = existing?.asrOpenRouterRouting ?: OpenRouterRoutingPolicy(),
                 credentialId = existing?.asrCredentialId,
                 secret = "",
             ),
@@ -271,6 +280,7 @@ internal fun SyncTextConfigPage(
         SyncTextConfigDraft(
             asrProfile = asr.profile,
             asrEndpoint = asr.endpoint,
+            asrOpenRouterRouting = asr.effectiveRouting,
             asrCredentialId = asr.credentialId,
             // Secrets are persisted only through SaveCredential. A page change must never
             // turn an uncommitted replacement into an implicit credential update.
@@ -433,6 +443,7 @@ internal fun SyncTextConfigPage(
                 else ->
                     AsrPage(
                         draft = asrDraft,
+                        providerList = state.asrProviderList?.takeIf { it.profile == asrDraft.profile },
                         connectionTest = state.asrConnectionTest,
                         busy = state.busy || state.configSaving,
                         hasSavedKey = asrSavedCredential != null,
@@ -445,6 +456,9 @@ internal fun SyncTextConfigPage(
                         listState = asrListState,
                         onDraftChanged = { asrDraft = it },
                         onCommit = { next -> commitDraft(asr = next) },
+                        onDiscoverProviders = { profile ->
+                            onAction(SyncTextAction.DiscoverOpenRouterAsrProviders(profile))
+                        },
                         onSaveCredential = { value ->
                             val next = asrDraft.copy(secret = value)
                             asrDraft = next
@@ -455,6 +469,7 @@ internal fun SyncTextConfigPage(
                                 SyncTextAction.TestAsrConnection(
                                     asrDraft.profile,
                                     asrDraft.endpoint,
+                                    asrDraft.effectiveRouting,
                                     asrDraft.credentialId,
                                     asrDraft.secret.takeIf(String::isNotBlank),
                                     fingerprint,
@@ -623,8 +638,7 @@ private fun TranslationPage(
     val routingReady =
         draft.protocol != TranslationProtocol.ChatCompletions ||
             !isOfficialOpenRouterEndpoint(draft.endpoint) ||
-            draft.openRouterRouting.mode != OpenRouterRoutingMode.Provider ||
-            !draft.openRouterRouting.providerTag.isNullOrBlank()
+            draft.openRouterRouting.hasProviderIfRequired()
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize().navigationBarsPadding().testTag("sync-text-translation-page"),
@@ -739,6 +753,7 @@ private fun TranslationPage(
 @Composable
 private fun AsrPage(
     draft: AsrPageDraft,
+    providerList: AsrProviderList?,
     connectionTest: ConnectionTestUiState,
     busy: Boolean,
     hasSavedKey: Boolean,
@@ -747,12 +762,14 @@ private fun AsrPage(
     listState: LazyListState,
     onDraftChanged: (AsrPageDraft) -> Unit,
     onCommit: (AsrPageDraft) -> Unit,
+    onDiscoverProviders: (AsrProfile) -> Unit,
     onSaveCredential: (String) -> Unit,
     onTest: (String) -> Unit,
     onTextInputFocusChanged: (Boolean) -> Unit,
 ) {
     val fingerprint = draft.asrFingerprint()
     val stale = connectionTest.testedFingerprint != null && connectionTest.testedFingerprint != fingerprint
+    var routingReset by remember(draft.profile.provider) { mutableStateOf(false) }
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize().navigationBarsPadding().testTag("sync-text-asr-page"),
@@ -763,10 +780,12 @@ private fun AsrPage(
             AsrProviderPicker(
                 value = draft.profile.provider,
                 onValueChange = { provider ->
+                    if (provider == draft.profile.provider) return@AsrProviderPicker
                     val next =
                         draft.copy(
                             profile = AsrProfile.defaultFor(provider),
                             endpoint = provider.defaultEndpoint,
+                            openRouterRouting = OpenRouterRoutingPolicy(),
                             credentialId = null,
                             secret = "",
                         )
@@ -780,11 +799,16 @@ private fun AsrPage(
                 value = draft.profile,
                 options = AsrProfile.forProvider(draft.profile.provider),
                 onValueChange = {
-                    val next = draft.copy(profile = it)
+                    if (it == draft.profile) return@AsrModelPicker
+                    routingReset = draft.effectiveRouting.mode == OpenRouterRoutingMode.Provider
+                    val next = draft.copy(profile = it, openRouterRouting = OpenRouterRoutingPolicy())
                     onDraftChanged(next)
                     onCommit(next)
                 },
             )
+            if (routingReset && draft.supportsRouting) {
+                Text("已更换识别模型，路由已恢复为自动选择", color = AppSecondaryText, fontSize = 12.sp)
+            }
         }
         if (draft.profile.provider.endpointEditable) {
             item {
@@ -795,6 +819,27 @@ private fun AsrPage(
                     onCommit = { value -> onCommit(draft.copy(endpoint = value)) },
                     onFocusChanged = onTextInputFocusChanged,
                 )
+            }
+        }
+        if (draft.supportsRouting) {
+            item {
+                OpenRouterRoutingSection(
+                    value = draft.effectiveRouting,
+                    modes = listOf(OpenRouterRoutingMode.Auto, OpenRouterRoutingMode.Provider),
+                    providers = providerList?.providers.orEmpty(),
+                    loadingProviders = providerList?.loading == true,
+                    providersError = providerList?.error,
+                    onOpenProviders = { onDiscoverProviders(draft.profile) },
+                    onValueChange = {
+                        routingReset = false
+                        val next = draft.copy(openRouterRouting = it)
+                        onDraftChanged(next)
+                        onCommit(next)
+                    },
+                )
+                if (!draft.effectiveRouting.hasProviderIfRequired()) {
+                    Text("请先选择提供商", color = AppSecondaryText, fontSize = 12.sp)
+                }
             }
         }
         item {
@@ -816,7 +861,8 @@ private fun AsrPage(
                     state = connectionTest,
                     stale = stale,
                     enabled = !busy && isHttpsEndpoint(draft.endpoint) &&
-                        (draft.credentialId != null || draft.secret.isNotBlank()),
+                        (draft.credentialId != null || draft.secret.isNotBlank()) &&
+                        draft.effectiveRouting.hasProviderIfRequired(),
                     onClick = { onTest(fingerprint) },
                 )
             }
@@ -1043,6 +1089,7 @@ private fun ProtocolPicker(
 @Composable
 private fun OpenRouterRoutingSection(
     value: OpenRouterRoutingPolicy,
+    modes: List<OpenRouterRoutingMode> = OpenRouterRoutingMode.entries,
     providers: List<OpenRouterProviderOption>,
     loadingProviders: Boolean,
     providersError: String?,
@@ -1051,7 +1098,7 @@ private fun OpenRouterRoutingSection(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("OpenRouter 路由", color = AppPrimaryText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-        OpenRouterRoutingModePicker(value.mode) { mode ->
+        OpenRouterRoutingModePicker(value.mode, modes) { mode ->
             onValueChange(
                 value.copy(
                     mode = mode,
@@ -1083,6 +1130,7 @@ private fun OpenRouterRoutingSection(
 @Composable
 private fun OpenRouterRoutingModePicker(
     value: OpenRouterRoutingMode,
+    modes: List<OpenRouterRoutingMode>,
     onValueChange: (OpenRouterRoutingMode) -> Unit,
 ) {
     var visible by remember { mutableStateOf(false) }
@@ -1090,7 +1138,7 @@ private fun OpenRouterRoutingModePicker(
     if (visible) {
         ModalBottomSheet(onDismissRequest = { visible = false }, containerColor = AppSurfaceRaised) {
             SheetTitle("路由模式")
-            OpenRouterRoutingMode.entries.forEach { candidate ->
+            modes.forEach { candidate ->
                 SheetChoiceRow(
                     title = candidate.routingLabel(),
                     selected = candidate == value,
@@ -1961,13 +2009,16 @@ private fun credentialsFor(
 
 private fun SyncTextConfigDraft.isComplete(): Boolean =
     isHttpsEndpoint(asrEndpoint) &&
+        asrOpenRouterRouting.hasProviderIfRequired() &&
         (asrCredentialId != null || asrSecret?.isNotBlank() == true) &&
         (
             translationProtocol != TranslationProtocol.ChatCompletions ||
                 !isOfficialOpenRouterEndpoint(translationEndpoint) ||
-                openRouterRouting.mode != OpenRouterRoutingMode.Provider ||
-                !openRouterRouting.providerTag.isNullOrBlank()
+                openRouterRouting.hasProviderIfRequired()
         )
+
+private fun OpenRouterRoutingPolicy.hasProviderIfRequired(): Boolean =
+    mode != OpenRouterRoutingMode.Provider || !providerTag.isNullOrBlank()
 
 private fun TranslationPageDraft.translationFingerprint(): String =
     fingerprintOf(
@@ -1984,7 +2035,15 @@ private fun TranslationPageDraft.translationFingerprint(): String =
     )
 
 private fun AsrPageDraft.asrFingerprint(): String =
-    fingerprintOf(profile.name, endpoint.trim(), credentialId.orEmpty(), secret)
+    fingerprintOf(
+        profile.name,
+        endpoint.trim(),
+        effectiveRouting.mode.name,
+        effectiveRouting.providerTag.orEmpty(),
+        effectiveRouting.allowFallbacks.toString(),
+        credentialId.orEmpty(),
+        secret,
+    )
 
 private fun fingerprintOf(vararg values: String): String =
     MessageDigest.getInstance("SHA-256")

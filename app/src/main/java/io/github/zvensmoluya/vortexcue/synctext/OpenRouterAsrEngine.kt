@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -27,6 +28,7 @@ data class AsrRequest(
     val window: AsrWindowPlan,
     val sourceLanguage: String? = null,
     val endpoint: String = OpenRouterAsrEngine.OpenRouterTranscriptionUrl,
+    val openRouterRouting: OpenRouterRoutingPolicy = OpenRouterRoutingPolicy(),
     val checkNetwork: () -> Unit = {},
 )
 
@@ -39,6 +41,7 @@ data class AsrWindowResult(
     val requestBytes: Long,
     val responseBytes: Long,
     val requestId: String?,
+    val providerName: String? = null,
 )
 
 class AsrException(
@@ -51,6 +54,7 @@ class AsrException(
     val rawResponse: ByteArray? = null,
     message: String,
     cause: Throwable? = null,
+    val providerName: String? = null,
 ) : IOException(message, cause)
 
 interface AsrEngine {
@@ -110,11 +114,12 @@ class OpenRouterAsrEngine internal constructor(
                 }
             if (exchange.status !in 200..299) throw classifyFailure(exchange, request.apiKey)
             val root = parseRoot(exchange)
+            val provider = root.reportedProvider(request.apiKey)
             val parsed =
                 try {
                     adapter.parseResponse(root, request.sourceLanguage)
                 } catch (error: AsrException) {
-                    throw error.withResponseContext(exchange)
+                    throw error.withResponseContext(exchange, provider)
                 }
             val windowSegments = AsrTimelineMerger.windowSegments(request.window, parsed.timeline)
             return AsrWindowResult(
@@ -125,7 +130,8 @@ class OpenRouterAsrEngine internal constructor(
                 httpStatus = exchange.status,
                 requestBytes = exchange.requestBytes,
                 responseBytes = exchange.body.size.toLong(),
-                requestId = exchange.requestId,
+                requestId = exchange.asrRequestId,
+                providerName = provider,
             )
         } finally {
             permit.release()
@@ -133,7 +139,8 @@ class OpenRouterAsrEngine internal constructor(
     }
 
     internal suspend fun classifyFailure(exchange: HttpExchange, apiKey: String): AsrException {
-        val message = extractError(exchange.body).replace(apiKey, "[redacted]").take(600)
+        val root = runCatching { json.parseToJsonElement(exchange.body.toString(Charsets.UTF_8)).jsonObject }.getOrNull()
+        val message = extractError(root).replace(apiKey, "[redacted]").take(600)
         val temporary = exchange.status == 408 || exchange.status == 429 || exchange.status in 500..599
         if (temporary) budget.degradeToSerial()
         return AsrException(
@@ -149,7 +156,8 @@ class OpenRouterAsrEngine internal constructor(
             shouldSplit = exchange.status == 413,
             retryAfterMs = if (temporary) parseRetryAfterMs(exchange.headers["Retry-After"]) else null,
             httpStatus = exchange.status,
-            requestId = exchange.requestId,
+            requestId = exchange.asrRequestId,
+            providerName = root?.reportedProvider(apiKey),
             rawResponse = exchange.body,
             message = message,
         )
@@ -164,25 +172,19 @@ class OpenRouterAsrEngine internal constructor(
                 retryable = false,
                 shouldSplit = false,
                 httpStatus = exchange.status,
-                requestId = exchange.requestId,
+                requestId = exchange.asrRequestId,
                 rawResponse = exchange.body,
                 message = "ASR response was not a JSON object",
                 cause = error,
             )
         }
 
-    private fun extractError(bytes: ByteArray): String {
-        val body = bytes.toString(Charsets.UTF_8)
-        return runCatching {
-            val root = json.parseToJsonElement(body) as? JsonObject
-            val error = root?.get("error")
-            when (error) {
-                is JsonObject -> error.string("message")
-                is JsonPrimitive -> error.contentOrNull
-                else -> root?.string("message")
-            }
-        }.getOrNull()?.takeIf(String::isNotBlank) ?: "OpenRouter returned an ASR error"
-    }
+    private fun extractError(root: JsonObject?): String =
+        when (val error = root?.get("error")) {
+            is JsonObject -> error.string("message")
+            is JsonPrimitive -> error.contentOrNull
+            else -> root?.string("message")
+        }?.takeIf(String::isNotBlank) ?: "OpenRouter returned an ASR error"
 
     companion object {
         const val OpenRouterBaseUrl = "https://openrouter.ai/api/v1"
@@ -216,6 +218,21 @@ class OpenRouterAsrEngine internal constructor(
     }
 }
 
+internal fun isOfficialOpenRouterAsrEndpoint(endpoint: String): Boolean {
+    val url = endpoint.trim().toHttpUrlOrNull() ?: return false
+    return url.isHttps && url.host == "openrouter.ai" && url.port == 443 &&
+        url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null &&
+        url.encodedPath.trimEnd('/') in setOf("", "/api/v1", "/api/v1/audio/transcriptions")
+}
+
+private val HttpExchange.asrRequestId: String?
+    get() = headers["X-Generation-Id"] ?: requestId
+
+// The requested slug is a routing preference, not evidence of which endpoint served the audio.
+private fun JsonObject.reportedProvider(apiKey: String): String? =
+    (string("provider") ?: string("provider_name") ?: objectValue("error").objectValue("metadata").string("provider_name"))
+        ?.trim()?.takeIf { it.length in 1..128 && !it.contains(apiKey) && it.none(Char::isISOControl) }
+
 internal fun asrTransportFailure(error: IOException) =
     AsrException(
         category = GenerationErrorCategory.TemporaryNetwork,
@@ -225,14 +242,15 @@ internal fun asrTransportFailure(error: IOException) =
         cause = error,
     )
 
-internal fun AsrException.withResponseContext(exchange: HttpExchange) =
+internal fun AsrException.withResponseContext(exchange: HttpExchange, reportedProvider: String? = null) =
     AsrException(
         category = category,
         retryable = retryable,
         shouldSplit = shouldSplit,
         retryAfterMs = retryAfterMs,
         httpStatus = httpStatus ?: exchange.status,
-        requestId = requestId ?: exchange.requestId,
+        requestId = requestId ?: exchange.asrRequestId,
+        providerName = providerName ?: reportedProvider,
         rawResponse = rawResponse ?: exchange.body,
         message = message ?: "ASR response timeline was invalid",
         cause = this,
@@ -277,11 +295,13 @@ internal fun openRouterAsrJsonRequestBody(
     StreamingAsrJsonRequestBody(
         file = request.wavFile,
         spec = adapter.requestSpec(request),
+        routing = request.openRouterRouting.normalizedForAsr(request.profile, request.endpoint),
     )
 
 private class StreamingAsrJsonRequestBody(
     private val file: File,
     spec: OpenRouterAsrRequestSpec,
+    routing: OpenRouterRoutingPolicy,
 ) : RequestBody() {
     private val prefix: ByteArray
     private val suffix: ByteArray
@@ -305,7 +325,15 @@ private class StreamingAsrJsonRequestBody(
                 append(jsonString(spec.responseFormat))
                 append(",\"timestamp_granularities\":[")
                 append(jsonString(spec.timestampGranularity))
-                append("]}")
+                append(']')
+                if (routing.mode == OpenRouterRoutingMode.Provider) {
+                    // STT uses order for priority and only for a hard restriction. Chat's sort does not apply.
+                    val key = if (routing.allowFallbacks) "order" else "only"
+                    append(",\"provider\":{\"$key\":[")
+                    append(jsonString(requireNotNull(routing.providerTag)))
+                    append("]}")
+                }
+                append('}')
             }.toByteArray(Charsets.UTF_8)
     }
 

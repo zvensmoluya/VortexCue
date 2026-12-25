@@ -4,6 +4,7 @@ import java.io.IOException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -77,6 +78,16 @@ class TranslationModelCatalog(
             throw IOException("提供商列表请求失败（HTTP ${exchange.status}）")
         }
         return parseOpenRouterProviders(exchange.body)
+    }
+
+    suspend fun fetchOpenRouterAsrProviders(profile: AsrProfile): List<OpenRouterProviderOption> {
+        require(profile.provider == AsrProvider.OpenRouter) { "仅支持 OpenRouter 识别模型" }
+        val request = Request.Builder().url("${OpenRouterAsrEngine.OpenRouterTranscriptionUrl}/models").build()
+        val exchange = executor.execute(request)
+        if (exchange.status !in 200..299) {
+            throw IOException("识别提供商列表请求失败（HTTP ${exchange.status}）")
+        }
+        return parseOpenRouterAsrProviders(profile, exchange.body)
     }
 
     companion object {
@@ -167,11 +178,36 @@ internal fun parseOpenRouterProviders(bytes: ByteArray): List<OpenRouterProvider
         ?: return emptyList()
     val endpoints = root["data"]?.let { it as? JsonObject }?.get("endpoints") as? JsonArray
         ?: return emptyList()
-    return endpoints.mapNotNull { element ->
-        val item = element as? JsonObject ?: return@mapNotNull null
-        val tag = item["tag"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf(String::isNotBlank)
+    return endpoints.asModelArray().providerOptions("tag")
+}
+
+internal fun String.isValidAsrProviderTag(): Boolean =
+    length in 1..128 && all { it.code in 0x21..0x7e }
+
+internal fun parseOpenRouterAsrProviders(profile: AsrProfile, bytes: ByteArray): List<OpenRouterProviderOption> {
+    val root = runCatching { Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject }.getOrNull()
+        ?: return emptyList()
+    val model = root["data"].asModelArray().firstOrNull { it["id"] == JsonPrimitive(profile.modelId) }
+        ?: return emptyList()
+    // The model lists the union of all endpoints' parameters. Only the individual endpoint is routable.
+    return model["endpoints"].asModelArray().filter { endpoint ->
+        endpoint["output_modalities"].asModelArray().any { output ->
+            if (output["type"] != JsonPrimitive("transcription")) return@any false
+            val params = output["supported_parameters"] as? JsonObject ?: return@any false
+            val formats = (params["response_format"] as? JsonObject)?.get("values") as? JsonArray
+            val timestamps = (params["timestamp_granularities"] as? JsonObject)?.get("items") as? JsonObject
+            val granularities = timestamps?.get("values") as? JsonArray
+            formats?.contains(JsonPrimitive("verbose_json")) == true &&
+                granularities?.contains(JsonPrimitive(profile.timestampGranularity)) == true
+        }
+    }.providerOptions("provider_slug").filter { it.tag.isValidAsrProviderTag() }
+}
+
+private fun List<JsonObject>.providerOptions(tagKey: String): List<OpenRouterProviderOption> =
+    mapNotNull { item ->
+        val tag = (item[tagKey] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf(String::isNotBlank)
             ?: return@mapNotNull null
-        val providerName = item["provider_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val providerName = (item["provider_name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         val variant = tag.substringAfter('/', missingDelimiterValue = "").replace("/", " · ")
         OpenRouterProviderOption(
             tag = tag,
@@ -181,4 +217,3 @@ internal fun parseOpenRouterProviders(bytes: ByteArray): List<OpenRouterProvider
         )
     }.distinctBy(OpenRouterProviderOption::tag)
         .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, OpenRouterProviderOption::displayName))
-}

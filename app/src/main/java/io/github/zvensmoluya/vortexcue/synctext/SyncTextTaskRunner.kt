@@ -870,6 +870,7 @@ class SyncTextTaskRunner(
                             AsrRequest(
                                 profile = AsrProfile.fromStoredValue(attempt.asrProfile),
                                 endpoint = attempt.asrEndpoint,
+                                openRouterRouting = attempt.asrOpenRouterRouting(),
                                 apiKey = key,
                                 wavFile = wav,
                                 window = plan,
@@ -1583,6 +1584,7 @@ class SyncTextTaskRunner(
                     sequence = sequence,
                     stage = GenerationStage.RecognizingSpeech.name,
                     provider = attempt.asrProfile,
+                    providerName = result?.providerName ?: error?.providerName,
                     providerRequestId = result?.requestId ?: error?.requestId,
                     workUnitKind = AsrWorkUnitKind,
                     workUnitId = windowId,
