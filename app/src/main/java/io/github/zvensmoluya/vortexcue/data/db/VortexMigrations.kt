@@ -396,3 +396,21 @@ internal val MIGRATION_16_17 =
             connection.execSQL("ALTER TABLE `sync_text_request_attempt` ADD COLUMN `provider_name` TEXT")
         }
     }
+
+internal val MIGRATION_17_18 =
+    object : Migration(17, 18) {
+        override suspend fun migrate(connection: SQLiteConnection) {
+            connection.execSQL(
+                "ALTER TABLE `generation_attempt` ADD COLUMN `translation_request_count` INTEGER NOT NULL DEFAULT 0",
+            )
+            connection.execSQL(
+                """
+                UPDATE generation_attempt
+                SET translation_request_count = (
+                    SELECT COUNT(*) FROM sync_text_request_attempt AS request
+                    WHERE request.attempt_id = generation_attempt.attempt_id AND request.stage = 'Translating'
+                )
+                """.trimIndent(),
+            )
+        }
+    }

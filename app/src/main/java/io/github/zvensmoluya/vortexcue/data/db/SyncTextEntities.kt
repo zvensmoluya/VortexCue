@@ -324,6 +324,8 @@ data class GenerationAttemptEntity(
     val asrOpenRouterProvider: String? = null,
     @ColumnInfo(name = "asr_openrouter_allow_fallbacks", defaultValue = "1")
     val asrOpenRouterAllowFallbacks: Boolean = true,
+    @ColumnInfo(name = "translation_request_count", defaultValue = "0")
+    val translationRequestCount: Int = 0,
 )
 
 @Entity(

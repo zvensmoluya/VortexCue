@@ -34,7 +34,7 @@ V1 不包含：
 - 翻译协议、HTTPS Endpoint、Model 和翻译凭据引用；
 - 默认目标语言与展示模式。
 
-应用支持多个方案及一个默认方案。方案被编辑后只影响新任务；任务持有不可变 snapshot 和 attempt。更新同一凭据 ID 可以修复引用该凭据的旧任务。凭据可以标记为 ASR、翻译或共用；仍被方案或任务引用时禁止删除。
+应用支持多个方案及一个默认方案。编辑方案只影响新任务。继续或重试原任务时，沿用该 attempt 的模型和配置快照。更新同一凭据 ID 可以修复引用该凭据的旧任务。凭据可以标记为 ASR、翻译或共用；仍被方案或任务引用时禁止删除。
 
 `GenerationRequest` 的输入只有：
 
@@ -65,7 +65,7 @@ V1 不包含：
 
 ## 3. 持久化、Revision 与私有资产
 
-Room v17 使用关系表表达 credential metadata、scheme、task、不可变 task snapshot、attempt、ASR window、source preparation checkpoint、translation batch、request attempt、generated slot / result、runner lease、queue control、diagnostic event、Artifact metadata、Timeline revision 和 revision-artifact manifest。任务表额外保存可变的计费网络许可和当前网络等待原因，不通过改写 immutable snapshot 表达运行期授权。不得重新引入聚合 JSON 快照或把完整 cue 正文存入 Room。
+Room v18 使用关系表表达 credential metadata、scheme、task、不可变 task snapshot、attempt、ASR window、source preparation checkpoint、translation batch、request attempt、generated slot / result、runner lease、queue control、diagnostic event、Artifact metadata、Timeline revision 和 revision-artifact manifest。任务表额外保存可变的计费网络许可和当前网络等待原因，不通过改写 immutable snapshot 表达运行期授权。不得重新引入聚合 JSON 快照或把完整 cue 正文存入 Room。
 
 正文统一保存到 `noBackupFilesDir/text_artifacts/<kind>/<prefix>/<artifactId>.bin`。Artifact ID 是完整确定性 envelope 的 SHA-256；envelope 包含 magic、schema / codec / canonicalizer version、kind 和长度前缀 payload。decoder 必须拒绝未知版本、损坏、截断和 metadata/hash 不一致。SRT / VTT / ASS / LRC 仅是导入边界格式，不再作为内部 checkpoint 或 result 协议。
 
@@ -81,7 +81,7 @@ Artifact GC 以 Room 可达图为准：当前 Track / slot publication、target 
 
 API key 由 Android Keystore 中的 AES-GCM 主密钥加密，密文位于 `noBackupFilesDir`。备份规则排除 Room、WorkManager 数据库、生成文字、字幕缓存、任务工件和凭据，只允许少量显示偏好备份。
 
-策略 v4 沿用 Room v17 与既有 Artifact 编码。已发布的原文、译文及旧 checkpoint 保持可读，升级不触发重新生成。数据库迁移范围见[产品指南](GUIDE.md)。
+v17→v18 在 `generation_attempt` 新增 `translation_request_count`。迁移时按 attempt 统计 `sync_text_request_attempt` 中仍保留的 `stage = 'Translating'` 记录，旧版未落库或已清理的请求无法追溯。Artifact 编码不变。已发布的原文、译文及旧 checkpoint 保持可读，升级不触发重新生成。数据库迁移范围见[产品指南](GUIDE.md)。
 
 ## 4. 语言与翻译 policy
 
@@ -120,7 +120,8 @@ v4 只读取正式原文。即使旧原文附有 `SourceContext`，新翻译也�
 - **再补相邻原文。** 从近到远选取至多前 80 条、后 40 条。邻文的估算用量取本批带编号的正文用量和剩余输入预算中的较小值作为上限。空间不足时裁剪邻文，保留正文。最多并发 4 个请求，在不增加批数的前提下均衡预计输出量，不为填满并发额外拆批。
 - **只给待译行编号。** `TRANSLATE_ONLY` 中使用从 1 开始的批内数字编号。`CONTEXT_BEFORE` 与 `CONTEXT_AFTER` 只读且无编号。少量补译保留原批编号。校验通过后再映射回稳定 cue ID 和原时间范围，不按返回顺序猜测。
 - **分开处理拒译和可恢复错误。** 一旦识别到协议明确拒译或正文中的拒译答复，即停止本次翻译，不自动重试、不补译、不发布拒译内容。其余响应严格检查漏行、重复或未知编号、空译文、解释性正文、协议标记和极端异常输出。对可重试的网络错误，每次翻译操作连同首次请求最多尝试 3 次。格式恢复最多一次，少量坏行只允许一次合并补译。明确的容量错误才允许局部二分，单条不再拆分。
-- **限制额外请求。** 以当前原文和安全分批规则计算基础批数 `N`。同一 attempt 的翻译网络调用最多 `2N + 2` 次，四个并发工作线程共享额度，重试、补译和拆分都计入。恢复时扣除仍有记录的翻译请求，剩余额度不足以处理待完成批次时停止。已取消且未落库的请求无法追溯，该上限不能代替服务端的消费限制。
+- **限制额外请求。** 按当前原文和安全分批规则计算基础批数 `N`。同一 attempt 的并发批次共享 `2N + 2` 次额度，包括网络重试、格式恢复、补译和拆分后的请求。恢复时按 `translation_request_count` 计算剩余额度，不足以处理待完成批次时停止。
+- **发送前登记。** 取得并发许可并通过网络检查后，先在同一事务中扣减一次额度并插入请求记录，再调用协议适配器。结果回填原行。取消时标记 `Cancelled`，进程中断时可能只留下未完成的记录，两者都计一次。清理 7 天前的请求明细不会重置计数。登记次数是保守上限，即使最终未发出也会占用额度。实际计费以服务商记录为准。
 - **按批提交，整片发布。** 每批完整校验后提交 Artifact 与 checkpoint。全部批次通过校验且与固定原文对齐后才发布正式译文。失败时不替换原有文字轨。
 
 恢复时按 attempt 快照核对策略、请求 schema 和提示词 hash，复用已提交批次和持久化范围。v3 翻译继续使用 schema 1、稳定 ID 和旧版 `SourceContext`，只在缺失字面量 `cue-` 前缀且可唯一命中时做本地补全。旧分批计划若出现异常的请求放大，停止自动续发。不能静默切换策略、重复付费或把新旧策略结果拼在一起。
@@ -185,7 +186,7 @@ OpenRouter ASR 收到 HTTP 2xx 响应后，先提取服务端报告的 `usage`�
 
 API 34+ 使用一个覆盖整条队列的 UIDT Job；API 26-33 使用唯一前台 `CoroutineWorker`。两条路径通过 Room lease 保证全进程只有一个 runner，不复用 `PlaybackService`。UIDT 提交必须检查 `JobScheduler` 返回值；后台条件不允许提交时保留进程内 deferred 状态，并在 Activity 真正进入前台后重试。
 
-Debug 诊断以本地结构化事件记录调度、runner、任务、work-unit 和发布边界。Request attempt 必须关联具体 window / batch，分别保存操作序号、网络重试序号、真实起止时间和 monotonic duration。诊断默认不得写入 Key、认证头、请求 prompt、媒体路径或 cue 正文；原始响应仍按 7 天 TTL 独立保存，只有显式采集时才进入诊断包。
+Debug 诊断以本地结构化事件记录调度、runner、任务、work-unit 和发布边界。Request attempt 必须关联具体 window / batch，保存操作序号、网络重试序号和开始时间。请求结束后记录结束时间和单调时钟测得的耗时。未收到完整结果时，未知的用量和费用留空。诊断默认不得写入 Key、认证头、请求 prompt、媒体路径或 cue 正文；原始响应仍按 7 天 TTL 独立保存，只有显式采集时才进入诊断包。
 
 队列规则：
 
@@ -223,6 +224,7 @@ V1 UI 只增加方案编辑器、生成确认页、Home / Player 共用任务抽
 - 队列 lease、暂停 / 恢复、全局暂停、计费网络授权、同方案阻塞与原子结果替换；
 - 新旧提示词 hash、单次原文纠错与兼容重发、异常循环压缩、事件标签、可疑短语、稀疏修改和旧版 `SourceContext` 读取。
 - 正文优先的输入与输出预算、邻文裁剪、批内编号与稳定 ID 映射、拒译停止、格式恢复、少量补译、旧计划恢复保护、通用与简中策略。
+- 翻译请求登记与结果回填、并发取消和进程中断后的额度恢复、旧库迁移和明细过期后保留计数。
 - 四种协议的 URL、认证头、请求结构、响应解析、usage、错误分类、重试、跨源重定向和脱敏；
 - Room 的不可变方案 snapshot、任务恢复、slot 替换、凭据引用约束、TTL prune；
 - canonical cue 稳定 ID、binary codec 确定性、版本拒绝、损坏与截断检测；

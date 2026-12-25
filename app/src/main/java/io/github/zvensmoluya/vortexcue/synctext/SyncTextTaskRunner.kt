@@ -520,13 +520,10 @@ class SyncTextTaskRunner(
                                 )
                             },
                         ) { effectiveRequest ->
-                            translation.translate(
+                            requestTranslation(
+                                attempt = attempt,
                                 protocol = protocol,
                                 request = effectiveRequest,
-                                retryNetwork = false,
-                                onAttempt = { networkAttempt ->
-                                    recordSourcePreparationAttempt(attempt, protocol, networkAttempt)
-                                },
                                 onStreamEvent = { event ->
                                     when (event) {
                                         is TranslationStreamEvent.AttemptStarted ->
@@ -1163,8 +1160,7 @@ class SyncTextTaskRunner(
             if (policy.requestSchemaVersion == 1) SourceContextPromptRenderer.render(source.sourceContext) else ""
         val reference = planner.plan(modelSource, overhead)
         val saved = dao.translationBatches(attempt.attemptId)
-        val previousCalls = dao.requestAttempts(attempt.attemptId).count { it.stage == GenerationStage.Translating.name }
-        val budget = TranslationRunBudget(reference.size, previousCalls)
+        val budget = TranslationRunBudget(reference.size, attempt.translationRequestCount)
         val roots = saved.filter { it.parentBatchId == null }.sortedBy { it.firstCueIndex }
         val plans =
             if (saved.isEmpty()) {
@@ -1323,7 +1319,8 @@ class SyncTextTaskRunner(
                 val operation = operationOrdinal.incrementAndGet()
                 val receivedIds = mutableSetOf<String>()
                 val outputBuffer = StringBuilder()
-                translation.translate(
+                requestTranslation(
+                    attempt = attempt,
                     protocol = protocol,
                     request =
                         TranslationProviderRequest(
@@ -1337,16 +1334,9 @@ class SyncTextTaskRunner(
                             userAgent = attempt.translationUserAgent,
                             checkNetwork = { ensureNetworkAllowed(task) },
                         ),
-                    reserveAttempt = budget::reserve,
-                    onAttempt = { networkAttempt ->
-                        recordTranslationAttempt(
-                            attempt = attempt,
-                            protocol = protocol,
-                            batchId = entity.batchId,
-                            operationOrdinal = operation,
-                            networkAttempt = networkAttempt,
-                        )
-                    },
+                    batchId = entity.batchId,
+                    budget = budget,
+                    operationOrdinal = operation,
                     onStreamEvent = { event ->
                         when (event) {
                             is TranslationStreamEvent.AttemptStarted -> {
@@ -1589,94 +1579,84 @@ class SyncTextTaskRunner(
         return cues
     }
 
-    private suspend fun recordTranslationAttempt(
+    private suspend fun requestTranslation(
         attempt: GenerationAttemptEntity,
         protocol: TranslationProtocol,
-        batchId: String,
-        operationOrdinal: Int,
-        networkAttempt: TranslationNetworkAttempt,
-    ) {
-        val response = networkAttempt.response
-        val error = networkAttempt.error
-        val raw = response?.rawResponse ?: error?.rawResponse
-        val requestAttemptId = newId()
-        val rawFile = raw?.let { rawResponses.write("$requestAttemptId.json", it) }
-        val timestamp = nowMs()
-        database.withWriteTransaction {
-            val sequence = dao.nextRequestSequence(attempt.attemptId)
-            dao.upsertRequestAttempt(
-                RequestAttemptEntity(
-                    requestAttemptId = requestAttemptId,
-                    attemptId = attempt.attemptId,
-                    sequence = sequence,
-                    stage = GenerationStage.Translating.name,
-                    provider = protocol.name,
-                    providerRequestId = response?.requestId ?: error?.requestId,
-                    workUnitKind = TranslationWorkUnitKind,
-                    workUnitId = batchId,
-                    operationOrdinal = operationOrdinal,
-                    retryOrdinal = networkAttempt.attemptNumber,
-                    requestBytes = response?.requestBytes,
-                    responseBytes = response?.responseBytes ?: raw?.size?.toLong(),
-                    httpStatus = response?.httpStatus ?: error?.httpStatus,
-                    inputTokens = response?.usage?.inputTokens,
-                    outputTokens = response?.usage?.outputTokens,
-                    totalTokens = response?.usage?.totalTokens,
-                    costUsd = response?.usage?.costUsd,
-                    rawResponseFileName = rawFile,
-                    errorCategory = error?.category?.name,
-                    errorMessage = error?.diagnosticDetails()?.take(600),
-                    startedAtMs = networkAttempt.startedAtMs ?: timestamp,
-                    finishedAtMs = networkAttempt.finishedAtMs ?: timestamp,
-                    durationMs = networkAttempt.durationMs,
-                    retainUntilMs = timestamp + RawRetentionMs,
-                ),
-            )
-        }
+        request: TranslationProviderRequest,
+        batchId: String? = null,
+        budget: TranslationRunBudget? = null,
+        operationOrdinal: Int = 1,
+        onStreamEvent: suspend (TranslationStreamEvent) -> Unit,
+    ): TranslationProviderResponse {
+        // Preparation also uses the translation gateway, but has its own single-call policy.
+        require((batchId == null) == (budget == null))
+        // Each operation has its own reservation. Transport retries run sequentially within it.
+        lateinit var reserved: RequestAttemptEntity
+        return translation.translate(
+            protocol = protocol,
+            request = request,
+            retryNetwork = batchId != null,
+            reserveAttempt = { pending ->
+                reserved = database.withWriteTransaction {
+                    if (budget != null && dao.reserveTranslationRequest(attempt.attemptId, budget.limit) != 1) {
+                        throw TranslationBudgetExceededException("Translation request limit reached")
+                    }
+                    val row = RequestAttemptEntity(
+                        requestAttemptId = newId(),
+                        attemptId = attempt.attemptId,
+                        sequence = dao.nextRequestSequence(attempt.attemptId),
+                        stage = if (batchId == null) GenerationStage.PreparingSource.name else GenerationStage.Translating.name,
+                        provider = protocol.name,
+                        workUnitKind = if (batchId == null) SourcePreparationWorkUnitKind else TranslationWorkUnitKind,
+                        workUnitId = batchId ?: attempt.attemptId,
+                        operationOrdinal = operationOrdinal,
+                        retryOrdinal = pending.attemptNumber,
+                        requestBytes = null,
+                        responseBytes = null,
+                        httpStatus = null,
+                        inputTokens = null,
+                        outputTokens = null,
+                        totalTokens = null,
+                        costUsd = null,
+                        rawResponseFileName = null,
+                        errorCategory = null,
+                        errorMessage = null,
+                        startedAtMs = requireNotNull(pending.startedAtMs),
+                        finishedAtMs = null,
+                        retainUntilMs = nowMs() + RawRetentionMs,
+                    )
+                    dao.insertRequestAttempt(row)
+                    row
+                }
+            },
+            onAttempt = { outcome -> finishTranslationRequest(reserved, outcome) },
+            onStreamEvent = onStreamEvent,
+        )
     }
 
-    private suspend fun recordSourcePreparationAttempt(
-        attempt: GenerationAttemptEntity,
-        protocol: TranslationProtocol,
-        networkAttempt: TranslationNetworkAttempt,
-    ) {
-        val response = networkAttempt.response
-        val error = networkAttempt.error
+    private suspend fun finishTranslationRequest(reserved: RequestAttemptEntity, outcome: TranslationNetworkAttempt) {
+        val response = outcome.response
+        val error = outcome.error
         val raw = response?.rawResponse ?: error?.rawResponse
-        val requestAttemptId = newId()
-        val rawFile = raw?.let { rawResponses.write("$requestAttemptId.json", it) }
-        val timestamp = nowMs()
-        database.withWriteTransaction {
-            val sequence = dao.nextRequestSequence(attempt.attemptId)
-            dao.upsertRequestAttempt(
-                RequestAttemptEntity(
-                    requestAttemptId = requestAttemptId,
-                    attemptId = attempt.attemptId,
-                    sequence = sequence,
-                    stage = GenerationStage.PreparingSource.name,
-                    provider = protocol.name,
-                    providerRequestId = response?.requestId ?: error?.requestId,
-                    workUnitKind = SourcePreparationWorkUnitKind,
-                    workUnitId = attempt.attemptId,
-                    operationOrdinal = 1,
-                    retryOrdinal = networkAttempt.attemptNumber,
-                    requestBytes = response?.requestBytes,
-                    responseBytes = response?.responseBytes ?: raw?.size?.toLong(),
-                    httpStatus = response?.httpStatus ?: error?.httpStatus,
-                    inputTokens = response?.usage?.inputTokens,
-                    outputTokens = response?.usage?.outputTokens,
-                    totalTokens = response?.usage?.totalTokens,
-                    costUsd = response?.usage?.costUsd,
-                    rawResponseFileName = rawFile,
-                    errorCategory = error?.category?.name,
-                    errorMessage = error?.diagnosticDetails()?.take(600),
-                    startedAtMs = networkAttempt.startedAtMs ?: timestamp,
-                    finishedAtMs = networkAttempt.finishedAtMs ?: timestamp,
-                    durationMs = networkAttempt.durationMs,
-                    retainUntilMs = timestamp + RawRetentionMs,
-                ),
-            )
-        }
+        val rawFile = raw?.let { rawResponses.write("${reserved.requestAttemptId}.json", it) }
+        dao.updateRequestAttempt(
+            reserved.copy(
+                providerRequestId = response?.requestId ?: error?.requestId,
+                requestBytes = response?.requestBytes,
+                responseBytes = response?.responseBytes ?: raw?.size?.toLong(),
+                httpStatus = response?.httpStatus ?: error?.httpStatus,
+                inputTokens = response?.usage?.inputTokens,
+                outputTokens = response?.usage?.outputTokens,
+                totalTokens = response?.usage?.totalTokens,
+                costUsd = response?.usage?.costUsd,
+                rawResponseFileName = rawFile,
+                errorCategory = if (outcome.cancelled) "Cancelled" else error?.category?.name,
+                errorMessage = error?.diagnosticDetails()?.take(600),
+                finishedAtMs = outcome.finishedAtMs,
+                durationMs = outcome.durationMs,
+                retainUntilMs = nowMs() + RawRetentionMs,
+            ),
+        )
     }
 
     private suspend fun recordAsrAttempt(

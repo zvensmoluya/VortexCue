@@ -97,7 +97,7 @@ ASR 共用传输层，每个模型单独注册请求、时间戳解析和语言�
 
 所有 ASR 模型共享版本化的 overlap seam：新窗口 checkpoint 保留上传范围内的完整 cue，相邻窗口按文字、时间与顺序对齐重复证据；ownership 作为默认归属，仅在两侧文字不兼容且时间范围冲突时于接缝处分界，避免把长 cue 错误拉伸到另一侧；旧 `fixed_v1` checkpoint 继续使用原语义，不静默重发历史付费请求。用户可以发送一个极短的测试音频确认连接，测试不会创建同步文字结果。ASR 源语言属于单次运行属性，不进入模型配置；启动声音识别时可选择自动检测、日语、英语或简体中文，并把选择冻结到任务 snapshot。
 
-生成使用当前配置。已有可用原文时直接翻译，没有原文才执行 ASR。即使只有一条音轨，开始识别前也要让用户确认音轨和本次识别语言。
+新任务使用当前配置。更换翻译模型后，继续或重试已有任务仍使用原模型。已有可用原文时直接翻译，没有原文才执行 ASR。即使只有一条音轨，开始识别前也要让用户确认音轨和本次识别语言。
 
 完整 ASR 经过原文准备（Source Preparation v4）后发布。明确选择简体中文时先在本地繁转简，自动检测时保留识别结果的简繁。应用保留原始识别窗口，另在单条字幕内压缩异常长的连续重复，保留前后对白和短重复。明确标记的声音事件由本地规则移除。常见的 Whisper 误识别短语只标为可疑，真实的道谢等对白应保留。
 
@@ -106,6 +106,8 @@ ASR 共用传输层，每个模型单独注册请求、时间戳解析和语言�
 新任务使用翻译策略 v4。应用只翻译正式原文，优先安排待译正文，再按剩余预算补入相邻原文。只有待译行带批内数字编号。原文准备不再提取 `SourceContext`，翻译也不发送旧的 `SourceContext` 或用已译内容更新记忆。翻译阶段不改动原文。若识别出模型拒译，应用停止自动重试，保留已提交的批次和原有文字轨。所有批次都通过校验后才发布整部译文。分批预算和校验规则见[同步文字规格](ASR_TRANSLATION_V1_SPEC.md)。
 
 播放器分别提示“翻译失败 · 模型拒译”和“翻译失败 · 已达请求上限”。达到上限的任务可停止生成，播放器和内容菜单不再提供继续该任务的按钮。拒译后仍可手动重试，受同一任务的请求上限约束。
+
+翻译请求在发送前登记。已登记的请求即使因暂停、其他批次失败或进程中断而未完成，也占用一次额度。清理 7 天前的请求明细不会重置次数。实际发送和计费情况以服务商记录为准。
 
 简中翻译把非词汇语气标记、网络速记和其他表达性符号自然化为中文措辞或标点，避免重复情绪表达和模型新增的括号式说明。真实原文括号仍保留。
 
@@ -129,9 +131,11 @@ Normal Player 的主体固定为“上一句弱化 / 当前句主视觉 / 下一
 
 ## 8. 数据与迁移
 
-Room 当前 schema 为 v17。`Work`、`WorkPart` 和作品进度独立持久化；`playlist_entry` 统一引用 Work 或 Content；Current Queue 保存可空的来源 Work/歌单入口上下文。v10→v11 保留旧歌单及顺序并迁移为 Content 入口，不自动创建 Work。`playlist.system_role` 继续唯一标识默认收藏。来源卡片由可用音频 locator 的 `sourceId + inferred work root` 动态聚合，RJ 根作为可信作品候选边界。
+Room 当前 schema 为 v18。`Work`、`WorkPart` 和作品进度独立持久化；`playlist_entry` 统一引用 Work 或 Content；Current Queue 保存可空的来源 Work/歌单入口上下文。v10→v11 保留旧歌单及顺序并迁移为 Content 入口，不自动创建 Work。`playlist.system_role` 继续唯一标识默认收藏。来源卡片由可用音频 locator 的 `sourceId + inferred work root` 动态聚合，RJ 根作为可信作品候选边界。
 
 v7→v8 通过自动迁移保留任务、结果和手测诊断数据，v8→v9 手动把旧虚拟文件夹和单归属成员关系迁移为同名多对多歌单。v9→v10 建立并保护默认收藏；v10→v11 把旧歌单成员无损迁移为 Content 类型 `playlist_entry`，为 Queue 增加来源上下文，作品表保持为空；v11→v12 保存翻译思考强度；v12→v13 新增独立的 `generation_runtime_status`，持久化正在发生的阶段事实，但不改变只按已提交 Artifact 推进的任务进度；v13→v14 为任务快照冻结媒体 locator、输入 source revision/hash 和预期切换的文字轨；v14→v15 新增 `source_preparation_checkpoint`，并在 attempt 中冻结 preparation policy version 与 prompt hash；v15→v16 保存 OpenRouter 翻译路由并冻结到 attempt。v16→v17 增加独立的 ASR 路由和请求提供商名称，旧配置和进行中的任务继续自动路由。现有多归属、播放时间、同步文字和忽略状态保持；旧 RJ 不自动吸收，用户可删除旧歌单后重新导入。v6 及其他不兼容版本仍允许破坏性重建。
+
+v17→v18 在 `generation_attempt` 新增 `translation_request_count`，按每个 attempt 仍保留的 `Translating` 请求条数初始化。旧版未写入或已清理的请求无法追溯。
 
 重建清理应用私有旧字幕缓存、旧 result/checkpoint VTT、孤立凭据文件和旧的 Home shortcut 数据；保留 Settings、用户原始媒体和 SAF 外部字幕文件。数据库不再把 `lastSurface` 当作启动入口；`PlayerSurface` 只管理运行期 Normal/Calibration/Glow 层级。
 
@@ -151,7 +155,7 @@ v7→v8 通过自动迁移保留任务、结果和手测诊断数据，v8→v9 �
 
 ## 9. 验收
 
-自动化覆盖：默认收藏保护、异构歌单引用、Work/Part 所有权、RJ 识别、格式副本合并、语义版本隔离、显式整理旧内容、作品队列展开与进度上下文；系统与文件夹只发现音频、位置稳定分组和自然排序；字幕 canonicalization、Source Preparation patch/协议、Artifact 审计与 GC；Room 首次创建、v7→v8、v8→v9、v9→v10、v10→v11、v11→v12、v12→v13、v13→v14、v14→v15、v15→v16、v16→v17 保留迁移与不兼容版本破坏性重建。
+自动化覆盖：默认收藏保护、异构歌单引用、Work/Part 所有权、RJ 识别、格式副本合并、语义版本隔离、显式整理旧内容、作品队列展开与进度上下文；系统与文件夹只发现音频、位置稳定分组和自然排序；字幕 canonicalization、Source Preparation patch/协议、Artifact 审计与 GC；Room 首次创建、v7→v8、v8→v9、v9→v10、v10→v11、v11→v12、v12→v13、v13→v14、v14→v15、v15→v16、v16→v17、v17→v18 保留迁移与不兼容版本破坏性重建。
 
 Compose UI 覆盖四 Tab、统一歌单列表中的作品与作品详情、混合歌单、全部内容、可信 RJ 作品导入、普通来源多目标导入、Mini Player、Queue、配置校验和 Back Stack。默认验证命令：
 

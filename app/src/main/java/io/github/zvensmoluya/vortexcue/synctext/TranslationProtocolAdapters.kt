@@ -8,13 +8,17 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -73,6 +77,7 @@ data class TranslationNetworkAttempt(
     val startedAtMs: Long? = null,
     val finishedAtMs: Long? = null,
     val durationMs: Long? = null,
+    val cancelled: Boolean = false,
 )
 
 class TranslationProtocolException(
@@ -169,85 +174,93 @@ class TranslationNetworkGateway(
         protocol: TranslationProtocol,
         request: TranslationProviderRequest,
         retryNetwork: Boolean = true,
-        reserveAttempt: () -> Unit = {},
+        reserveAttempt: suspend (TranslationNetworkAttempt) -> Unit = {},
         onAttempt: suspend (TranslationNetworkAttempt) -> Unit = {},
         onStreamEvent: suspend (TranslationStreamEvent) -> Unit = {},
     ): TranslationProviderResponse {
-        var lastFailure: TranslationProtocolException? = null
-        var attemptEpoch = 0L
-        repeat(MaxNetworkAttempts) { index ->
-            val startedAtMs = nowMs()
+        val adapter = registry.adapter(protocol)
+        for (number in 1..MaxNetworkAttempts) {
+            val permit = requestBudget.acquire()
+            val pending = TranslationNetworkAttempt(number, startedAtMs = nowMs())
             val startedElapsedMs = elapsedRealtimeMs()
+            var outcome: TranslationNetworkAttempt? = null
             try {
-                val adapter = registry.adapter(protocol)
-                val permit = requestBudget.acquire()
-                attemptEpoch = permit.cooldownEpoch
-                val response = try {
-                    request.checkNetwork()
-                    reserveAttempt()
-                    if (streamResponses) {
-                        notifyStreamEvent(onStreamEvent, TranslationStreamEvent.AttemptStarted(index + 1))
-                        awaitStreamingResponse(adapter, request, onStreamEvent)
-                            .also { notifyStreamEvent(onStreamEvent, TranslationStreamEvent.AttemptCompleted) }
-                    } else {
-                        try {
-                            withTimeout(nonStreamingRequestTimeoutMs) { adapter.translate(request) }
-                        } catch (timeout: TimeoutCancellationException) {
-                            throw TranslationProtocolException(
-                                category = GenerationErrorCategory.TemporaryNetwork,
-                                retryable = true,
-                                capacityExceeded = false,
-                                phase = TranslationFailurePhase.Transport,
-                                message = "Translation request timed out after ${nonStreamingRequestTimeoutMs}ms",
-                                cause = timeout,
-                            )
+                request.checkNetwork()
+                currentCoroutineContext().ensureActive()
+                reserveAttempt(pending)
+                try {
+                    currentCoroutineContext().ensureActive()
+                    val response =
+                        if (streamResponses) {
+                            notifyStreamEvent(onStreamEvent, TranslationStreamEvent.AttemptStarted(number))
+                            awaitStreamingResponse(adapter, request, onStreamEvent)
+                        } else {
+                            awaitResponse(adapter, request)
                         }
-                    }
-                } finally {
+                    outcome = pending.copy(response = response)
+                } catch (cancelled: CancellationException) {
+                    outcome = pending.copy(cancelled = true)
+                    throw cancelled
+                } catch (error: TranslationProtocolException) {
+                    outcome = pending.copy(error = error)
+                }
+            } finally {
+                // A sibling's refusal may cancel this coroutine at any suspension point.
+                // Only release and local bookkeeping survive cancellation, never the HTTP call.
+                withContext(NonCancellable) {
                     permit.release()
-                }
-                onAttempt(
-                    TranslationNetworkAttempt(
-                        attemptNumber = index + 1,
-                        response = response,
-                        startedAtMs = startedAtMs,
-                        finishedAtMs = nowMs(),
-                        durationMs = (elapsedRealtimeMs() - startedElapsedMs).coerceAtLeast(0L),
-                    ),
-                )
-                return response
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: TranslationProtocolException) {
-                lastFailure = error
-                if (streamResponses) notifyStreamEvent(onStreamEvent, TranslationStreamEvent.AttemptFailed)
-                if (error.category == GenerationErrorCategory.RateLimited) requestBudget.degradeToSerial()
-                onAttempt(
-                    TranslationNetworkAttempt(
-                        attemptNumber = index + 1,
-                        error = error,
-                        startedAtMs = startedAtMs,
-                        finishedAtMs = nowMs(),
-                        durationMs = (elapsedRealtimeMs() - startedElapsedMs).coerceAtLeast(0L),
-                    ),
-                )
-                if (!retryNetwork || !error.retryable || index == MaxNetworkAttempts - 1) throw error
-                val retryDelay = error.retryAfterMs ?: RetryDelaysMs[index]
-                if (
-                    error.category == GenerationErrorCategory.RateLimited ||
-                    error.category == GenerationErrorCategory.TemporaryNetwork
-                ) {
-                    requestBudget.awaitSharedBackoff(attemptEpoch, retryDelay, waitBeforeRetry)
-                } else {
-                    waitBeforeRetry(retryDelay)
-                }
-                if (error.category == GenerationErrorCategory.TemporaryNetwork) {
-                    retryJitterMs(retryDelay).coerceAtLeast(0L).takeIf { it > 0L }?.let { waitBeforeRetry(it) }
+                    outcome?.let {
+                        onAttempt(
+                            it.copy(
+                                finishedAtMs = nowMs(),
+                                durationMs = (elapsedRealtimeMs() - startedElapsedMs).coerceAtLeast(0L),
+                            ),
+                        )
+                    }
                 }
             }
+            currentCoroutineContext().ensureActive()
+            val result = checkNotNull(outcome)
+            result.response?.let { response ->
+                if (streamResponses) notifyStreamEvent(onStreamEvent, TranslationStreamEvent.AttemptCompleted)
+                return response
+            }
+            val error = checkNotNull(result.error)
+            if (streamResponses) notifyStreamEvent(onStreamEvent, TranslationStreamEvent.AttemptFailed)
+            if (error.category == GenerationErrorCategory.RateLimited) requestBudget.degradeToSerial()
+            if (!retryNetwork || !error.retryable || number == MaxNetworkAttempts) throw error
+            val retryDelay = error.retryAfterMs ?: RetryDelaysMs[number - 1]
+            if (
+                error.category == GenerationErrorCategory.RateLimited ||
+                error.category == GenerationErrorCategory.TemporaryNetwork
+            ) {
+                requestBudget.awaitSharedBackoff(permit.cooldownEpoch, retryDelay, waitBeforeRetry)
+            } else {
+                waitBeforeRetry(retryDelay)
+            }
+            if (error.category == GenerationErrorCategory.TemporaryNetwork) {
+                retryJitterMs(retryDelay).coerceAtLeast(0L).takeIf { it > 0L }?.let { waitBeforeRetry(it) }
+            }
         }
-        throw requireNotNull(lastFailure)
+        error("Unreachable")
     }
+
+    private suspend fun awaitResponse(
+        adapter: TranslationProtocolAdapter,
+        request: TranslationProviderRequest,
+    ): TranslationProviderResponse =
+        try {
+            withTimeout(nonStreamingRequestTimeoutMs) { adapter.translate(request) }
+        } catch (timeout: TimeoutCancellationException) {
+            throw TranslationProtocolException(
+                category = GenerationErrorCategory.TemporaryNetwork,
+                retryable = true,
+                capacityExceeded = false,
+                phase = TranslationFailurePhase.Transport,
+                message = "Translation request timed out after ${nonStreamingRequestTimeoutMs}ms",
+                cause = timeout,
+            )
+        }
 
     private suspend fun awaitStreamingResponse(
         adapter: TranslationProtocolAdapter,

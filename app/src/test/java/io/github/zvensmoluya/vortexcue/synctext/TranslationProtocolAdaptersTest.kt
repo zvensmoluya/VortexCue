@@ -1,8 +1,10 @@
 package io.github.zvensmoluya.vortexcue.synctext
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
@@ -747,7 +749,7 @@ class TranslationProtocolAdaptersTest {
     @Test
     fun `gateway retries temporary failures at most three times`() = runBlocking {
         var calls = 0
-        var reservations = 0
+        val reservations = mutableListOf<TranslationNetworkAttempt>()
         var wallClockMs = 1_000L
         var elapsedClockMs = 500L
         val waits = mutableListOf<Long>()
@@ -788,17 +790,46 @@ class TranslationProtocolAdaptersTest {
             gateway.translate(
                 TranslationProtocol.Responses,
                 request("https://example.test/v1/responses"),
-                reserveAttempt = { reservations++ },
+                reserveAttempt = reservations::add,
                 onAttempt = attempts::add,
             )
 
         assertEquals("ok", response.text)
         assertEquals(3, calls)
-        assertEquals(calls, reservations)
+        assertEquals(calls, reservations.size)
+        assertEquals(attempts.map { it.startedAtMs }, reservations.map { it.startedAtMs })
+        assertEquals(listOf(1, 2, 3), reservations.map { it.attemptNumber })
+        assertTrue(reservations.all { it.finishedAtMs == null && it.response == null && it.error == null })
         assertEquals(listOf(500L, 1_500L), waits)
         assertEquals(listOf(1, 2, 3), attempts.map(TranslationNetworkAttempt::attemptNumber))
         assertEquals(listOf(15L, 15L, 15L), attempts.map(TranslationNetworkAttempt::durationMs))
         assertTrue(attempts.all { requireNotNull(it.finishedAtMs) > requireNotNull(it.startedAtMs) })
+    }
+
+    @Test
+    fun `cancellation while queued or a failed network check does not spend a reservation`() = runBlocking {
+        val budget = TranslationRequestBudget(maxParallelRequests = 1)
+        val gateway = TranslationNetworkGateway(
+            registry = TranslationAdapterRegistry(listOf(ResponsesTranslationAdapter(BoundedHttpExecutor(testClient())))),
+            requestBudget = budget,
+        )
+        var reservations = 0
+        val permit = budget.acquire()
+        val req = request("https://example.test/v1/responses")
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+            gateway.translate(TranslationProtocol.Responses, req, reserveAttempt = { reservations++ })
+        }
+        waiting.cancelAndJoin()
+        permit.release()
+        val failure = runCatching {
+            gateway.translate(
+                TranslationProtocol.Responses,
+                req.copy(checkNetwork = { throw GenerationNetworkWaitException(GenerationNetworkWaitReason.Unavailable) }),
+                reserveAttempt = { reservations++ },
+            )
+        }.exceptionOrNull()
+        assertTrue(failure is GenerationNetworkWaitException)
+        assertEquals(0, reservations)
     }
 
     @Test

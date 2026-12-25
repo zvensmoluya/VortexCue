@@ -1,12 +1,15 @@
 package io.github.zvensmoluya.vortexcue.synctext
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** Shared across workers, repairs, capacity splits and transport retries for one translation attempt. */
 internal class TranslationRunBudget(plannedBatches: Int, previousCalls: Int) {
-    private var remaining = 2L * plannedBatches + 2L - previousCalls
+    val limit = 2L * plannedBatches + 2L
+    private var remaining = limit - previousCalls
 
     fun checkPending(count: Int) {
         if (count > 0 && count > remaining) {
@@ -33,21 +36,18 @@ class TranslationRequestBudget(maxParallelRequests: Int = 4) {
         cooldownMutex.lock()
         try {
             while (true) {
-                var acquired = false
                 val waiter = CompletableDeferred<Unit>()
                 mutex.withLock {
                     if (inFlight < parallelLimit) {
                         inFlight += 1
-                        acquired = true
-                    } else {
-                        waiters += waiter
+                        return Permit(cooldownEpoch)
                     }
+                    waiters += waiter
                 }
-                if (acquired) return Permit(mutex.withLock { cooldownEpoch })
                 try {
                     waiter.await()
                 } finally {
-                    mutex.withLock { waiters -= waiter }
+                    withContext(NonCancellable) { mutex.withLock { waiters -= waiter } }
                 }
             }
         } finally {

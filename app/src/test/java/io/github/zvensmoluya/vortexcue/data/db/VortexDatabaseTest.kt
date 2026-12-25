@@ -4,6 +4,7 @@ import androidx.paging.PagingSource
 import androidx.room3.Room
 import androidx.room3.withWriteTransaction
 import androidx.room3.testing.MigrationTestHelper
+import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import io.github.zvensmoluya.vortexcue.synctext.GenerationRuntimePhase
@@ -800,41 +801,8 @@ class VortexDatabaseTest {
                 autoMigrationSpecs = emptyList(),
             )
         helper.createDatabase(16).use { connection ->
-            connection.execSQL("INSERT INTO content VALUES ('content', 1, 0)")
-            connection.execSQL("INSERT INTO sync_text_credential VALUES ('key', 'ASR', 'Shared', '***', 1, 1)")
-            connection.execSQL(
-                """
-                INSERT INTO sync_text_scheme (
-                    scheme_id, name, asr_profile, asr_credential_id, asr_endpoint, translation_protocol,
-                    translation_openrouter_routing_mode, translation_openrouter_provider,
-                    translation_openrouter_allow_fallbacks, default_target_language, default_presentation_mode,
-                    is_default, created_at_ms, updated_at_ms
-                ) VALUES ('scheme', 'Default', 'OpenRouterWhisperV1', 'key', 'https://openrouter.ai/api/v1',
-                    'ChatCompletions', 'Provider', 'translator', 0, 'zh-CN', 'TargetOnly', 1, 1, 1)
-                """.trimIndent(),
-            )
-            connection.execSQL(
-                """
-                INSERT INTO generation_task (
-                    task_id, content_id, scheme_id, state, stage, queue_position, progress, waiting_for_network,
-                    paused, needs_attention, scheme_blocked, current_attempt_id, created_at_ms, updated_at_ms
-                ) VALUES ('task', 'content', 'scheme', 'Paused', 'RecognizingSpeech', 0, 0, 0, 1, 0, 0, 'attempt', 1, 1)
-                """.trimIndent(),
-            )
-            connection.execSQL(
-                """
-                INSERT INTO generation_attempt (
-                    attempt_id, task_id, ordinal, scheme_id, asr_profile, asr_credential_id, asr_endpoint,
-                    translation_protocol, translation_openrouter_routing_mode, translation_openrouter_provider,
-                    translation_openrouter_allow_fallbacks, policy_id, policy_version, policy_revision,
-                    system_prompt_sha256, request_schema_version, asr_window_ms, asr_overlap_ms,
-                    asr_max_encoded_bytes, state, created_at_ms
-                ) SELECT 'attempt', 'task', 0, scheme_id, asr_profile, asr_credential_id, asr_endpoint,
-                    translation_protocol, translation_openrouter_routing_mode, translation_openrouter_provider,
-                    translation_openrouter_allow_fallbacks, 'none', 1, 'v1', '', 1, 300000, 3000,
-                    25000000, 'Paused', 1 FROM sync_text_scheme
-                """.trimIndent(),
-            )
+            insertPausedTask(connection)
+            insertAttempt(connection, "attempt", 0)
             connection.execSQL(
                 """
                 INSERT INTO sync_text_request_attempt (
@@ -870,6 +838,56 @@ class VortexDatabaseTest {
     }
 
     @Test
+    fun versionSeventeenCountsRetainedTranslationRequestsPerAttemptIncludingUnknownOutcomes() = runBlocking {
+        val helper =
+            MigrationTestHelper(
+                databasePath = temporaryFolder.root.resolve("migration-v17-v18.db").toPath(),
+                schemaDirectoryPath = File("schemas").toPath(),
+                driver = BundledSQLiteDriver(),
+                databaseClass = VortexDatabase::class,
+                databaseFactory = { VortexDatabase_Impl() },
+                autoMigrationSpecs = emptyList(),
+            )
+        helper.createDatabase(17).use { connection ->
+            insertPausedTask(connection)
+            insertAttempt(connection, "attempt", 0)
+            insertAttempt(connection, "other", 1)
+            insertAttempt(connection, "asr-only", 2)
+            connection.execSQL(
+                """
+                INSERT INTO sync_text_request_attempt (
+                    request_attempt_id, attempt_id, sequence, stage, provider, started_at_ms, finished_at_ms, http_status
+                ) VALUES
+                    ('prepare', 'attempt', 1, 'PreparingSource', 'Responses', 1, 2, 200),
+                    ('complete', 'attempt', 2, 'Translating', 'Responses', 3, 4, 200),
+                    ('unknown', 'attempt', 3, 'Translating', 'Responses', 5, NULL, NULL),
+                    ('failed', 'other', 1, 'Translating', 'ChatCompletions', 6, 7, 503),
+                    ('asr', 'asr-only', 1, 'RecognizingSpeech', 'OpenRouterWhisperV1', 8, 9, 200)
+                """.trimIndent(),
+            )
+        }
+        helper.runMigrationsAndValidate(18, listOf(MIGRATION_17_18)).use { connection ->
+            insertAttempt(connection, "new", 3)
+            connection.prepare(
+                "SELECT attempt_id, translation_request_count FROM generation_attempt ORDER BY ordinal",
+            ).use { statement ->
+                val expected = listOf("attempt" to 2L, "other" to 1L, "asr-only" to 0L, "new" to 0L)
+                for ((id, count) in expected) {
+                    assertTrue(statement.step())
+                    assertEquals(id, statement.getText(0))
+                    assertEquals(count, statement.getLong(1))
+                }
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT COUNT(*), COUNT(finished_at_ms) FROM sync_text_request_attempt").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(5L, statement.getLong(0))
+                assertEquals(4L, statement.getLong(1))
+            }
+        }
+    }
+
+    @Test
     fun versionSixIsDestructivelyRebuiltAsVersionNine() = runBlocking {
         val path = temporaryFolder.root.resolve("migration-v6-v9.db").toPath()
         val helper =
@@ -896,6 +914,51 @@ class VortexDatabaseTest {
         assertNull(rebuilt.contentDao().content("old-content"))
         assertTrue(rebuilt.textStorageDao().artifacts().isEmpty())
         rebuilt.close()
+    }
+
+    private fun insertPausedTask(connection: SQLiteConnection) {
+        connection.execSQL("INSERT INTO content VALUES ('content', 1, 0)")
+        connection.execSQL("INSERT INTO sync_text_credential VALUES ('key', 'ASR', 'Shared', '***', 1, 1)")
+        connection.execSQL(
+            """
+            INSERT INTO sync_text_scheme (
+                scheme_id, name, asr_profile, asr_credential_id, asr_endpoint, translation_protocol,
+                translation_openrouter_routing_mode, translation_openrouter_provider,
+                translation_openrouter_allow_fallbacks, default_target_language, default_presentation_mode,
+                is_default, created_at_ms, updated_at_ms
+            ) VALUES ('scheme', 'Default', 'OpenRouterWhisperV1', 'key', 'https://openrouter.ai/api/v1',
+                'ChatCompletions', 'Provider', 'translator', 0, 'zh-CN', 'TargetOnly', 1, 1, 1)
+            """.trimIndent(),
+        )
+        connection.execSQL(
+            """
+            INSERT INTO generation_task (
+                task_id, content_id, scheme_id, state, stage, queue_position, progress, waiting_for_network,
+                paused, needs_attention, scheme_blocked, current_attempt_id, created_at_ms, updated_at_ms
+            ) VALUES ('task', 'content', 'scheme', 'Paused', 'RecognizingSpeech', 0, 0, 0, 1, 0, 0, 'attempt', 1, 1)
+            """.trimIndent(),
+        )
+    }
+
+    private fun insertAttempt(connection: SQLiteConnection, id: String, ordinal: Long) {
+        connection.prepare(
+            """
+            INSERT INTO generation_attempt (
+                attempt_id, task_id, ordinal, scheme_id, asr_profile, asr_credential_id, asr_endpoint,
+                translation_protocol, translation_openrouter_routing_mode, translation_openrouter_provider,
+                translation_openrouter_allow_fallbacks, policy_id, policy_version, policy_revision,
+                system_prompt_sha256, request_schema_version, asr_window_ms, asr_overlap_ms,
+                asr_max_encoded_bytes, state, created_at_ms
+            ) SELECT ?, 'task', ?, scheme_id, asr_profile, asr_credential_id, asr_endpoint,
+                translation_protocol, translation_openrouter_routing_mode, translation_openrouter_provider,
+                translation_openrouter_allow_fallbacks, 'none', 1, 'v1', '', 1, 300000, 3000,
+                25000000, 'Paused', 1 FROM sync_text_scheme
+            """.trimIndent(),
+        ).use { statement ->
+            statement.bindText(1, id)
+            statement.bindLong(2, ordinal)
+            statement.step()
+        }
     }
 
     private suspend fun insertContent(

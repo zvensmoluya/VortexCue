@@ -4,6 +4,7 @@ import androidx.room3.Dao
 import androidx.room3.Insert
 import androidx.room3.OnConflictStrategy
 import androidx.room3.Query
+import androidx.room3.Update
 import androidx.room3.Upsert
 import kotlinx.coroutines.flow.Flow
 
@@ -290,6 +291,18 @@ interface SyncTextDao {
 
     @Query("SELECT COALESCE(MAX(sequence), 0) + 1 FROM sync_text_request_attempt WHERE attempt_id = :attemptId")
     suspend fun nextRequestSequence(attemptId: String): Int
+
+    @Query(
+        "UPDATE generation_attempt SET translation_request_count = translation_request_count + 1 " +
+            "WHERE attempt_id = :attemptId AND translation_request_count < :limit",
+    )
+    suspend fun reserveTranslationRequest(attemptId: String, limit: Long): Int
+
+    @Insert
+    suspend fun insertRequestAttempt(entity: RequestAttemptEntity)
+
+    @Update
+    suspend fun updateRequestAttempt(entity: RequestAttemptEntity)
 
     @Upsert
     suspend fun upsertRequestAttempt(entity: RequestAttemptEntity)

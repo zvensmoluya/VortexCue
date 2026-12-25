@@ -179,7 +179,7 @@ class LiveMediaPipelineTest {
             TranslationBatchExecutor { systemPrompt, userPrompt ->
                 translation.translate(
                     protocol = config.translationProtocol,
-                    reserveAttempt = budget::reserve,
+                    reserveAttempt = { budget.reserve() },
                     request =
                         TranslationProviderRequest(
                             endpoint = endpoint,

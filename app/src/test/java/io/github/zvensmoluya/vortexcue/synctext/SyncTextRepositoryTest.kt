@@ -34,13 +34,16 @@ import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
-import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -856,7 +859,7 @@ class SyncTextTaskRunnerRecoveryTest {
                 .build()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         artifactStore = MemoryTextArtifactStore()
-        textStorage = TextStorageRepository(database, artifactStore, nowMs = { runnerClock++ })
+        textStorage = TextStorageRepository(database, artifactStore, nowMs = runnerClock::getAndIncrement)
         revisionReader = TimelineRevisionReader(textStorage)
         rawResponses = MemoryRawResponseStore()
         credentials = MemoryCredentialStore()
@@ -868,8 +871,8 @@ class SyncTextTaskRunnerRecoveryTest {
                 credentials = credentials,
                 policies = TranslationPolicyRegistry.forTesting(::promptBytes),
                 scope = scope,
-                nowMs = { runnerClock++ },
-                newId = { "runner-id-${runnerNextId++}" },
+                nowMs = runnerClock::getAndIncrement,
+                newId = { "runner-id-${runnerNextId.getAndIncrement()}" },
             )
     }
 
@@ -1096,6 +1099,11 @@ class SyncTextTaskRunnerRecoveryTest {
         assertEquals("zh-CN", presentation.result.targetLanguage)
         assertEquals("translated", presentation.targetCues?.single()?.text)
         assertEquals(2, adapter.calls.get())
+        val attempt = requireNotNull(repository.currentAttempt(task.taskId))
+        assertEquals(1, attempt.translationRequestCount)
+        val requests = database.syncTextDao().requestAttempts(attempt.attemptId)
+        assertEquals(listOf("RecognizingSpeech", "PreparingSource", "Translating"), requests.map { it.stage })
+        assertTrue(requests.all { it.finishedAtMs != null && it.httpStatus == 200 })
         assertEquals(TranslationReasoningLevel.Low, adapter.preparationRequest?.reasoningLevel)
         assertTrue(adapter.preparationRequest?.userPrompt?.contains("TIMELINE") == true)
         assertTrue(adapter.lastRequest?.userPrompt?.contains("window-0") == true)
@@ -1163,6 +1171,73 @@ class SyncTextTaskRunnerRecoveryTest {
     }
 
     @Test
+    fun `refusal cancels three parallel requests but all four count toward the budget after restart`() = runBlocking {
+        // Each pair of cues exceeds the output target, so each cue starts its own batch.
+        val task = submitImportedTranslation(4, cueText = "台詞".repeat(1_024))
+        val dao = database.syncTextDao()
+        val attemptId = requireNotNull(repository.currentAttempt(task.taskId)).attemptId
+        val startedIds = mutableListOf<String>()
+        val adapter = TestTranslationAdapter(translationText = "[1] 抱歉，我无法翻译这段内容。") { call ->
+            check(call <= 8) { "The remaining budget cannot cover all four pending batches" }
+            if (call % 4 != 0) awaitCancellation()
+
+            // The fourth adapter call sees every reservation before any response can be returned.
+            val pending = dao.requestAttempts(attemptId).filter { it.finishedAtMs == null }
+            assertEquals(4, pending.size)
+            assertEquals(call, requireNotNull(dao.attempt(attemptId)).translationRequestCount)
+            val batchIds = dao.translationBatches(attemptId).map { it.batchId }.toSet()
+            assertEquals(4, batchIds.size)
+            assertEquals(batchIds, pending.mapNotNull { it.workUnitId }.toSet())
+            assertTrue(pending.all { it.stage == GenerationStage.Translating.name && it.httpStatus == null })
+            startedIds += pending.map { it.requestAttemptId }
+        }
+
+        suspend fun runWithNewRunner(streamResponses: Boolean = false) = withTimeout(30_000L) {
+            val next = runner(RecoveringAsrEngine(), translationAdapter = adapter, streamResponses = streamResponses)
+            assertTrue(next.runUntilIdle())
+        }
+
+        repeat(2) { round ->
+            if (round > 0) repository.retryForContent(RunnerContentId)
+            runWithNewRunner(streamResponses = round == 1)
+            val failed = requireNotNull(dao.task(task.taskId))
+            assertEquals(attemptId, failed.currentAttemptId)
+            assertEquals(GenerationErrorCategory.TranslationRefused.name, failed.errorCategory)
+            val requests = dao.requestAttempts(attemptId)
+            assertEquals(4 * (round + 1), adapter.calls.get())
+            assertEquals(adapter.calls.get(), requests.size)
+            assertEquals(startedIds, requests.map { it.requestAttemptId })
+            val current = requests.takeLast(4)
+            val response = current.single { it.httpStatus == 200 }
+            assertEquals(1L, response.totalTokens)
+            assertTrue(response.rawResponseFileName != null)
+            val cancelled = current.filter { it.errorCategory == "Cancelled" }
+            assertEquals(3, cancelled.size)
+            cancelled.forEach {
+                assertNull(it.httpStatus)
+                assertNull(it.rawResponseFileName)
+                assertNull(it.inputTokens)
+                assertNull(it.outputTokens)
+                assertNull(it.totalTokens)
+                assertNull(it.costUsd)
+            }
+        }
+
+        // Four batches allow ten attempts. Eight have started, leaving only two for four pending batches.
+        assertEquals(8, requireNotNull(dao.attempt(attemptId)).translationRequestCount)
+        assertEquals(8, dao.pruneExpiredRequestAttempts(Long.MAX_VALUE))
+        repository.retryForContent(RunnerContentId)
+        runWithNewRunner()
+        val blocked = requireNotNull(dao.task(task.taskId))
+        assertEquals(attemptId, blocked.currentAttemptId)
+        assertEquals(GenerationTaskState.NeedsAttention.name, blocked.state)
+        assertEquals(GenerationErrorCategory.TranslationBudget.name, blocked.errorCategory)
+        assertEquals(8, adapter.calls.get())
+        assertEquals(8, requireNotNull(dao.attempt(attemptId)).translationRequestCount)
+        assertTrue(dao.requestAttempts(attemptId).isEmpty())
+    }
+
+    @Test
     fun `v3 resume reuses validated split child and only pays for the remaining range`() = runBlocking {
         val task = submitImportedTranslation(6)
         val dao = database.syncTextDao()
@@ -1210,6 +1285,10 @@ class SyncTextTaskRunnerRecoveryTest {
         val failed = requireNotNull(database.syncTextDao().task(task.taskId))
         assertEquals(GenerationErrorCategory.TranslationBudget.name, failed.errorCategory)
         assertEquals(4, adapter.calls.get())
+        assertEquals(4, requireNotNull(repository.currentAttempt(task.taskId)).translationRequestCount)
+        val attempts = database.syncTextDao().requestAttempts(failed.currentAttemptId)
+        assertEquals(4, attempts.size)
+        assertTrue(attempts.all { it.httpStatus == 413 && it.finishedAtMs != null })
         repository.resumeTask(task.taskId)
         assertTrue(runner.runUntilIdle())
         assertEquals(4, adapter.calls.get())
@@ -1225,11 +1304,11 @@ class SyncTextTaskRunnerRecoveryTest {
             message = "capacity exceeded",
         )
 
-    private suspend fun submitImportedTranslation(count: Int): GenerationTaskSummary {
+    private suspend fun submitImportedTranslation(count: Int, cueText: String = "台詞"): GenerationTaskSummary {
         prepareTranslation()
         val srt = (1..count).joinToString("\n\n") { n ->
             val seconds = n.toString().padStart(2, '0')
-            "$n\n00:00:$seconds,000 --> 00:00:$seconds,800\n台詞$n"
+            "$n\n00:00:$seconds,000 --> 00:00:$seconds,800\n$cueText$n"
         }
         val importer = TextImportCoordinator(
             RuntimeEnvironment.getApplication(),
@@ -1776,8 +1855,8 @@ class SyncTextTaskRunnerRecoveryTest {
                     streamResponses = streamResponses,
                 ),
             networkState = networkState,
-            nowMs = { runnerClock++ },
-            newId = { "lease-${runnerNextId++}" },
+            nowMs = runnerClock::getAndIncrement,
+            newId = { "lease-${runnerNextId.getAndIncrement()}" },
         )
 
     private suspend fun insertAudioContent(durationMs: Long) {
@@ -1824,8 +1903,8 @@ class SyncTextTaskRunnerRecoveryTest {
     companion object {
         private const val RunnerContentId = "runner-content"
         private const val RunnerLocatorId = "runner-locator"
-        private var runnerClock = 20_000L
-        private var runnerNextId = 20_000
+        private val runnerClock = AtomicLong(20_000L)
+        private val runnerNextId = AtomicInteger(20_000)
     }
 }
 
@@ -1982,7 +2061,7 @@ private class BoundaryStitchAsrEngine : AsrEngine {
 private class TestTranslationAdapter(
     private val preparationText: String = """{"patches":[]}""",
     private val translationText: String? = null,
-    private val beforeResponse: (Int) -> Unit = {},
+    private val beforeResponse: suspend (Int) -> Unit = {},
 ) : TranslationProtocolAdapter {
     override val protocol = TranslationProtocol.Responses
     val calls = AtomicInteger(0)

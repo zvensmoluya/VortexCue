@@ -87,7 +87,7 @@ class LiveRealFullPipelineTest {
                 TranslationBatchExecutor { systemPrompt, userPrompt ->
                     gateway.translate(
                         protocol = config.translationProtocol,
-                        reserveAttempt = budget::reserve,
+                        reserveAttempt = { budget.reserve() },
                         request =
                             providerRequest(
                                 config = config,
