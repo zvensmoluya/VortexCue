@@ -98,6 +98,7 @@ internal fun loadLivePromptAsset(id: String): ByteArray {
     val fileName =
         when (id) {
             "system.v2" -> "translation_system_v2.md"
+            "system.v3" -> "translation_system_v3.md"
             "style.zh-CN.v3" -> "translation_style_zh_cn_v3.md"
             else -> error("Unexpected prompt asset: $id")
         }
@@ -107,7 +108,7 @@ internal fun loadLivePromptAsset(id: String): ByteArray {
 }
 
 internal fun loadLiveSourcePreparationPrompt(): ByteArray =
-    requireNotNull(findRepositoryFile("app/src/main/res/raw/source_preparation_system_v2.md")) {
+    requireNotNull(findRepositoryFile("app/src/main/res/raw/source_preparation_system_v3.md")) {
         "Source preparation prompt asset is missing"
     }.readBytes()
 

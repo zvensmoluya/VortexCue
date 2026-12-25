@@ -36,11 +36,12 @@ class LiveRealFullPipelineTest {
             CanonicalTextNormalizer.normalizeGenerated(
                 SubtitleParser.parse(sourceFile.name, sourceFile.readBytes()),
             ).toSubtitleCues()
+        val source = AsrRepetitionGuard.compact(rawSource)
         val preparationPolicy =
             SourcePreparationPolicyRegistry.forTesting(::loadLiveSourcePreparationPrompt).resolve()
         val translationPolicy =
             TranslationPolicyRegistry.forTesting(::loadLivePromptAsset).resolve(config.targetLanguage)
-        val signals = SourcePreparationSignalDetector.detect(rawSource)
+        val signals = SourcePreparationSignalDetector.detect(source)
         val httpClientWrapper = SyncTextHttpClient("live-real-full-pipeline")
         val httpClient = httpClientWrapper.client
         try {
@@ -54,16 +55,18 @@ class LiveRealFullPipelineTest {
             val preparationResponse =
                 gateway.translate(
                     protocol = config.translationProtocol,
+                    retryNetwork = false,
                     request =
                         providerRequest(
                             config = config,
+                            reasoningLevel = config.sourcePreparationReasoningLevel,
                             endpoint = endpoint,
                             model = model,
                             apiKey = apiKey,
                             systemPrompt = preparationPolicy.systemPrompt,
                             userPrompt =
                                 SourcePreparationPromptRenderer.render(
-                                    rawSource,
+                                    source,
                                     sourceLanguage = config.mediaSourceLanguage,
                                     flags = signals.flags,
                                 ),
@@ -72,18 +75,19 @@ class LiveRealFullPipelineTest {
             val preparation =
                 SourcePreparationResponseParser.parse(
                     response = preparationResponse.text,
-                    sourceCues = rawSource,
+                    sourceCues = source,
                     policyDropIds = signals.policyPatches.mapTo(mutableSetOf(), SourceTextPatch::cueId),
                 )
             val patches = signals.policyPatches + preparation.patches
-            val publishedSource = SourcePatchApplier.apply(rawSource, patches)
-            val promptOverhead =
-                listOfNotNull(translationPolicy.systemPrompt, translationPolicy.stylePrompt).joinToString("\n\n")
-            val plans = TranslationBatchPlanner().plan(publishedSource, promptOverhead)
+            val publishedSource = SourcePatchApplier.apply(source, patches)
+            val promptOverhead = translationPolicy.systemPrompt + translationPolicy.stylePrompt.orEmpty()
+            val plans = TranslationBatchPlanner().plan(AsrRepetitionGuard.compact(publishedSource), promptOverhead)
+            val budget = TranslationRunBudget(plans.size, previousCalls = 0)
             val executor =
                 TranslationBatchExecutor { systemPrompt, userPrompt ->
                     gateway.translate(
                         protocol = config.translationProtocol,
+                        reserveAttempt = budget::reserve,
                         request =
                             providerRequest(
                                 config = config,
@@ -102,7 +106,6 @@ class LiveRealFullPipelineTest {
                         policy = translationPolicy,
                         sourceLanguage = config.mediaSourceLanguage,
                         targetLanguage = config.targetLanguage,
-                        sourceContext = preparation.sourceContext,
                     )
                 }
             val translated = batchOutputs.flatMap(TranslationBatchOutput::targetCues)
@@ -119,11 +122,12 @@ class LiveRealFullPipelineTest {
                 sourceFile = sourceFile,
                 model = model,
                 reasoningLevel = config.sourcePreparationReasoningLevel,
-                rawSource = rawSource,
+                source = source,
+                targetLanguage = config.targetLanguage,
                 publishedSource = publishedSource,
                 translated = aligned,
                 patches = patches,
-                context = SourceContextPromptRenderer.render(preparation.sourceContext),
+                compactedCount = rawSource.indices.count { rawSource[it] != source[it] },
                 preparationUsage = preparationResponse.usage,
                 translationUsage = batchOutputs.map(TranslationBatchOutput::usage).sumRealUsage(),
                 batchCount = plans.size,
@@ -150,6 +154,7 @@ class LiveRealFullPipelineTest {
         apiKey: String,
         systemPrompt: String,
         userPrompt: String,
+        reasoningLevel: TranslationReasoningLevel = TranslationReasoningLevel.Off,
     ) =
         TranslationProviderRequest(
             endpoint = endpoint,
@@ -157,7 +162,7 @@ class LiveRealFullPipelineTest {
             apiKey = apiKey,
             systemPrompt = systemPrompt,
             userPrompt = userPrompt,
-            reasoningLevel = config.sourcePreparationReasoningLevel,
+            reasoningLevel = reasoningLevel,
             userAgent = config.userAgent,
         )
 
@@ -183,18 +188,19 @@ class LiveRealFullPipelineTest {
         sourceFile: File,
         model: String,
         reasoningLevel: TranslationReasoningLevel,
-        rawSource: List<SubtitleCue>,
+        source: List<SubtitleCue>,
+        targetLanguage: String,
         publishedSource: List<SubtitleCue>,
         translated: List<SubtitleCue>,
         patches: List<SourceTextPatch>,
-        context: String,
+        compactedCount: Int,
         preparationUsage: UsageRecord,
         translationUsage: UsageRecord,
         batchCount: Int,
         formatRecoveryCount: Int,
         repairCount: Int,
     ) {
-        val rawById = rawSource.associateBy { requireNotNull(it.stableId) }
+        val sourceById = source.associateBy { requireNotNull(it.stableId) }
         val publishedById = publishedSource.associateBy { requireNotNull(it.stableId) }
         val translatedById = translated.associateBy { requireNotNull(it.stableId) }
         val totalUsage = listOf(preparationUsage, translationUsage).sumRealUsage()
@@ -204,9 +210,11 @@ class LiveRealFullPipelineTest {
                 appendLine()
                 appendLine("- Source: ${sourceFile.name}")
                 appendLine("- Model: $model")
-                appendLine("- Reasoning: ${reasoningLevel.name}")
-                appendLine("- Target language: zh-CN")
-                appendLine("- Raw cues: ${rawSource.size}")
+                appendLine("- Preparation reasoning: ${reasoningLevel.name}")
+                appendLine("- Translation reasoning: Off")
+                appendLine("- Target language: $targetLanguage")
+                appendLine("- Input cues: ${source.size}")
+                appendLine("- Cues with compacted repetitions: $compactedCount")
                 appendLine("- Published cues: ${publishedSource.size}")
                 appendLine("- Source patches: ${patches.size}")
                 appendLine("- Translation batches: $batchCount")
@@ -221,7 +229,7 @@ class LiveRealFullPipelineTest {
                 appendLine("| Cue | Operation | Before | After |")
                 appendLine("| --- | --- | --- | --- |")
                 patches.forEach { patch ->
-                    val before = requireNotNull(rawById[patch.cueId]).text
+                    val before = requireNotNull(sourceById[patch.cueId]).text
                     val after =
                         when (patch.operation) {
                             SourcePatchOperation.Drop -> "(dropped)"
@@ -230,21 +238,15 @@ class LiveRealFullPipelineTest {
                     appendLine("| ${patch.cueId} | ${patch.operation} | ${cell(before)} | ${cell(after)} |")
                 }
                 appendLine()
-                appendLine("## SourceContext")
-                appendLine()
-                appendLine("```text")
-                appendLine(context)
-                appendLine("```")
-                appendLine()
                 appendLine("## Published source and translation")
                 appendLine()
-                appendLine("| Time | Source | zh-CN |")
+                appendLine("| Time | Source | ${cell(targetLanguage)} |")
                 appendLine("| --- | --- | --- |")
-                publishedSource.forEach { source ->
-                    val id = requireNotNull(source.stableId)
+                publishedSource.forEach { cue ->
+                    val id = requireNotNull(cue.stableId)
                     val target = requireNotNull(translatedById[id])
                     requireNotNull(publishedById[id])
-                    appendLine("| ${srtTimestamp(source.startMs)} | ${cell(source.text)} | ${cell(target.text)} |")
+                    appendLine("| ${srtTimestamp(cue.startMs)} | ${cell(cue.text)} | ${cell(target.text)} |")
                 }
             },
         )

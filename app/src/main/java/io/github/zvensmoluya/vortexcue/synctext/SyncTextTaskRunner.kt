@@ -244,10 +244,18 @@ class SyncTextTaskRunner(
                 )
             }
         } catch (error: TranslationOutputException) {
+            val refused = error.issues.any { it.code == TranslationValidationIssueCode.Refusal }
             repository.blockTask(
                 task.taskId,
-                GenerationErrorCategory.InvalidResponse,
-                "Translation output failed strict cue validation",
+                if (refused) GenerationErrorCategory.TranslationRefused else GenerationErrorCategory.InvalidResponse,
+                if (refused) "模型拒绝翻译。" else "Translation output failed strict cue validation",
+                blockScheme = false,
+            )
+        } catch (error: TranslationBudgetExceededException) {
+            repository.blockTask(
+                task.taskId,
+                GenerationErrorCategory.TranslationBudget,
+                "翻译请求量异常，已停止生成以避免额外费用。",
                 blockScheme = false,
             )
         } catch (error: AsrException) {
@@ -333,7 +341,7 @@ class SyncTextTaskRunner(
                     usage = UsageRecord(),
                     resultId = snapshot.inputSourceResultId,
                     revisionId = revisionId,
-                    sourceContext = loadSourceContext(revisionId),
+                    sourceContext = if (attempt.policyVersion == 3) loadSourceContext(revisionId) else SourceContext.Empty,
                 )
             }
             val frozenResultId = requireNotNull(snapshot.inputSourceResultId) { "Translation source result is missing" }
@@ -344,7 +352,7 @@ class SyncTextTaskRunner(
             require(entity.targetLanguage == null && entity.completeness == GeneratedResultCompleteness.Final.name) {
                 "Translation requires a final source result"
             }
-            return requireNotNull(loadSourceResult(frozenResultId)) { "Translation source result is unavailable" }
+            return requireNotNull(loadSourceResult(frozenResultId, attempt.policyVersion == 3)) { "Translation source result is unavailable" }
         }
         return if (snapshot.sourceTrackId != null) {
             runtimeStatus.updateTask(task.taskId, GenerationRuntimePhase.MaterializingText)
@@ -374,7 +382,7 @@ class SyncTextTaskRunner(
         }
     }
 
-    private suspend fun loadSourceResult(resultId: String): SourceWork? {
+    private suspend fun loadSourceResult(resultId: String, legacyContext: Boolean): SourceWork? {
         val result = dao.generatedResult(resultId) ?: return null
         return SourceWork(
             cues = revisionReader.read(result.sourceRevisionId).toSubtitleCues(),
@@ -382,7 +390,7 @@ class SyncTextTaskRunner(
             usage = UsageRecord(result.inputTokens, result.outputTokens, result.totalTokens, result.costUsd),
             resultId = resultId,
             revisionId = result.sourceRevisionId,
-            sourceContext = loadSourceContext(result.sourceRevisionId),
+            sourceContext = if (legacyContext) loadSourceContext(result.sourceRevisionId) else SourceContext.Empty,
         )
     }
 
@@ -407,11 +415,13 @@ class SyncTextTaskRunner(
         ensureRunnable(task.taskId)
         repository.markRunning(task.taskId, GenerationStage.PreparingSource, SourcePreparationProgress)
         runtimeStatus.updateTask(task.taskId, GenerationRuntimePhase.PreparingSource)
-        val policy = sourcePreparationPolicies.resolve()
+        val policy = sourcePreparationPolicies.resolve(attempt.sourcePreparationPolicyVersion)
         verifySourcePreparationPolicySnapshot(attempt, policy)
         val scriptNormalized = AsrSourceTextNormalizer.normalize(source.cues, snapshot.sourceLanguage)
-        val normalizedSource = CanonicalTextNormalizer.normalizeGenerated(scriptNormalized).toSubtitleCues()
-        val inputTimeline = CanonicalTextNormalizer.normalizeGenerated(normalizedSource)
+        val inputTimeline = CanonicalTextNormalizer.normalizeGenerated(scriptNormalized)
+        // Hash the unmodified evidence. Only the prepared view can be compacted.
+        val cues = inputTimeline.toSubtitleCues()
+        val normalizedSource = if (policy.version >= 4) AsrRepetitionGuard.compact(cues) else cues
         val inputHash = canonicalContentHash(inputTimeline)
         val existing = dao.sourcePreparation(attempt.attemptId)
         if (
@@ -438,6 +448,9 @@ class SyncTextTaskRunner(
             )
         }
 
+        if (existing?.outputArtifactId != null) {
+            throw CheckpointIntegrityException("Source preparation checkpoint cannot be reused")
+        }
         val startedAtMs = nowMs()
         val signals = SourcePreparationSignalDetector.detect(normalizedSource)
         dao.upsertSourcePreparation(
@@ -484,6 +497,7 @@ class SyncTextTaskRunner(
                                     normalizedSource,
                                     source.language,
                                     signals.flags,
+                                    policyVersion = policy.version,
                                 ),
                             reasoningLevel = policy.reasoningLevel,
                             openRouterRouting = attempt.openRouterRouting(),
@@ -509,6 +523,7 @@ class SyncTextTaskRunner(
                             translation.translate(
                                 protocol = protocol,
                                 request = effectiveRequest,
+                                retryNetwork = false,
                                 onAttempt = { networkAttempt ->
                                     recordSourcePreparationAttempt(attempt, protocol, networkAttempt)
                                 },
@@ -544,6 +559,7 @@ class SyncTextTaskRunner(
                         response = response.text,
                         sourceCues = normalizedSource,
                         policyDropIds = signals.policyPatches.mapTo(mutableSetOf(), SourceTextPatch::cueId),
+                        policyVersion = policy.version,
                     )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -716,7 +732,7 @@ class SyncTextTaskRunner(
                                     sourceLanguage = language,
                                     targetLanguage = null,
                                     presentationMode = TextPresentationMode.TargetOnly,
-                                    sourceCues = presentationPrefix,
+                                    sourceCues = if (attempt.sourcePreparationPolicyVersion >= 4) AsrRepetitionGuard.compact(presentationPrefix) else presentationPrefix,
                                     targetCues = null,
                                     usage = prefixWork.map(WindowTranscript::usage).sumRealUsage(),
                                     sourceModel = AsrProfile.fromStoredValue(attempt.asrProfile).modelId,
@@ -1060,22 +1076,38 @@ class SyncTextTaskRunner(
         targetLanguage: String,
     ) {
         runtimeStatus.updateTask(task.taskId, GenerationRuntimePhase.PreparingTranslation)
-        val policy = policies.resolve(targetLanguage)
+        val policy = policies.resolve(targetLanguage, attempt.policyVersion)
         verifyPolicySnapshot(attempt, policy)
         val normalizedSource = CueIdNormalizer.normalize(source.cues)
         val planner = TranslationBatchPlanner()
-        val sourceContextPrompt = SourceContextPromptRenderer.render(source.sourceContext)
+        // Old ASR revisions may predate repetition cleanup. Never rewrite the pinned source or imported subtitles.
+        val legacyAsr = source.revisionId?.let { dao.sourcePreparationForRevision(it)?.policyVersion }?.let { it < 4 } == true
+        val modelSource = if (legacyAsr) AsrRepetitionGuard.compact(normalizedSource) else normalizedSource
+        val overhead = policy.systemPrompt + policy.stylePrompt.orEmpty() +
+            if (policy.requestSchemaVersion == 1) SourceContextPromptRenderer.render(source.sourceContext) else ""
+        val reference = planner.plan(modelSource, overhead)
+        val saved = dao.translationBatches(attempt.attemptId)
+        val previousCalls = dao.requestAttempts(attempt.attemptId).count { it.stage == GenerationStage.Translating.name }
+        val budget = TranslationRunBudget(reference.size, previousCalls)
+        val roots = saved.filter { it.parentBatchId == null }.sortedBy { it.firstCueIndex }
         val plans =
-            planner.plan(
-                normalizedSource,
-                policy.systemPrompt + policy.stylePrompt.orEmpty() + sourceContextPrompt,
-            )
-        var entities = dao.translationBatches(attempt.attemptId)
-        if (entities.isEmpty()) {
-            entities = plans.map { plan -> plan.toEntity(attempt.attemptId, "${attempt.attemptId}-batch-${plan.ordinal}") }
-            dao.upsertTranslationBatches(entities)
-        }
-        val initialByRange = entities.filter { it.parentBatchId == null }.associateBy { it.firstCueIndex to it.lastCueIndex }
+            if (saved.isEmpty()) {
+                budget.checkPending(reference.size)
+                reference
+            } else {
+                // Never silently replan paid ranges after upgrading or resuming a split.
+                checkPartition(roots, 0, modelSource.lastIndex)
+                budget.checkPending(saved.count { it.state != CompletedState && it.state != SplitState })
+                roots.map { restorePlan(it, modelSource, overhead) }
+            }
+        val entities =
+            if (saved.isEmpty()) {
+                plans.map { it.toEntity(attempt.attemptId, "${attempt.attemptId}-batch-${it.ordinal}") }
+                    .also { dao.upsertTranslationBatches(it) }
+            } else {
+                roots
+            }
+        val initialByRange = entities.associateBy { it.firstCueIndex to it.lastCueIndex }
         val initiallyCompletedRanges =
             initialByRange.filterValues { it.state == CompletedState && it.resultArtifactId != null }.keys
         val completed = AtomicInteger(initiallyCompletedRanges.size)
@@ -1087,8 +1119,7 @@ class SyncTextTaskRunner(
         val outputs =
             fifoParallelMap(plans, TranslationParallelism) { plan ->
                 val range = plan.firstCueIndex to plan.lastCueIndex
-                val entity = initialByRange[range]
-                    ?: plan.toEntity(attempt.attemptId, newId()).also { dao.upsertTranslationBatch(it) }
+                val entity = initialByRange.getValue(range)
                 processTranslationBatch(
                     task,
                     snapshot,
@@ -1096,7 +1127,9 @@ class SyncTextTaskRunner(
                     policy,
                     snapshot.sourceLanguage ?: source.language,
                     source.sourceContext,
-                    normalizedSource,
+                    modelSource,
+                    overhead,
+                    budget,
                     plan,
                     entity,
                 ).also {
@@ -1138,6 +1171,8 @@ class SyncTextTaskRunner(
         sourceLanguage: String?,
         sourceContext: SourceContext,
         allSource: List<SubtitleCue>,
+        overhead: String,
+        budget: TranslationRunBudget,
         plan: TranslationBatchPlan,
         entity: TranslationBatchEntity,
     ): List<BatchWork> {
@@ -1161,8 +1196,10 @@ class SyncTextTaskRunner(
         }
         if (entity.state == SplitState) {
             val children = dao.translationBatches(attempt.attemptId).filter { it.parentBatchId == entity.batchId }
-            return children.sortedBy(TranslationBatchEntity::ordinal).flatMap { child ->
-                val childPlan = planForRange(allSource, child.firstCueIndex, child.lastCueIndex, child.ordinal)
+                .sortedBy { it.firstCueIndex }
+            checkPartition(children, entity.firstCueIndex, entity.lastCueIndex)
+            return children.flatMap { child ->
+                val childPlan = restorePlan(child, allSource, overhead)
                 processTranslationBatch(
                     task,
                     snapshot,
@@ -1171,6 +1208,8 @@ class SyncTextTaskRunner(
                     sourceLanguage,
                     sourceContext,
                     allSource,
+                    overhead,
+                    budget,
                     childPlan,
                     child,
                 )
@@ -1202,10 +1241,10 @@ class SyncTextTaskRunner(
         val reasoningLevel =
             attempt.translationReasoningLevel.enumValueOr(TranslationReasoningLevel.Off)
         val operationOrdinal = AtomicInteger(0)
+        val expectedIds = plan.requestRows(policy).translateOnly.mapNotNull(SubtitleCue::stableId).toSet()
         val batchExecutor =
             TranslationBatchExecutor { systemPrompt, userPrompt ->
                 val operation = operationOrdinal.incrementAndGet()
-                val expectedIds = plan.translateOnly.mapNotNull(SubtitleCue::stableId).toSet()
                 val receivedIds = mutableSetOf<String>()
                 val outputBuffer = StringBuilder()
                 translation.translate(
@@ -1222,6 +1261,7 @@ class SyncTextTaskRunner(
                             userAgent = attempt.translationUserAgent,
                             checkNetwork = { ensureNetworkAllowed(task) },
                         ),
+                    reserveAttempt = budget::reserve,
                     onAttempt = { networkAttempt ->
                         recordTranslationAttempt(
                             attempt = attempt,
@@ -1422,6 +1462,8 @@ class SyncTextTaskRunner(
                     sourceLanguage,
                     sourceContext,
                     allSource,
+                    overhead,
+                    budget,
                     childPlan,
                     childEntity,
                 )
@@ -1613,6 +1655,7 @@ class SyncTextTaskRunner(
         if (
             attempt.policyId != policy.policyId ||
             attempt.policyVersion != policy.version ||
+            attempt.requestSchemaVersion != policy.requestSchemaVersion ||
             attempt.policyRevision != policy.originRevision ||
             attempt.systemPromptSha256 != policy.systemPromptSha256 ||
             attempt.stylePromptSha256 != policy.stylePromptSha256
@@ -1637,21 +1680,29 @@ class SyncTextTaskRunner(
         if (!repository.isRunnable(taskId)) throw TaskDeferredException()
     }
 
-    private fun planForRange(
+    private fun checkPartition(rows: List<TranslationBatchEntity>, first: Int, last: Int) {
+        var next = first
+        for (row in rows) {
+            if (row.firstCueIndex != next || row.lastCueIndex !in next..last ||
+                (row.state == CompletedState && row.resultArtifactId == null)
+            ) throw CheckpointIntegrityException("Invalid saved translation range")
+            next = row.lastCueIndex + 1
+        }
+        if (next != last + 1) throw CheckpointIntegrityException("Incomplete saved translation ranges")
+    }
+
+    private fun restorePlan(
+        row: TranslationBatchEntity,
         cues: List<SubtitleCue>,
-        first: Int,
-        last: Int,
-        ordinal: Int,
-    ) =
-        TranslationBatchPlan(
-            ordinal = ordinal,
-            firstCueIndex = first,
-            lastCueIndex = last,
-            contextBefore = cues.subList(maxOf(0, first - 80), first),
-            translateOnly = cues.subList(first, last + 1),
-            contextAfter = cues.subList(last + 1, minOf(cues.size, last + 1 + 40)),
-            estimatedInputTokens = 0,
-        )
+        overhead: String,
+    ): TranslationBatchPlan {
+        val first = row.firstCueIndex
+        val last = row.lastCueIndex
+        if (row.state == CompletedState || row.state == SplitState) {
+            return TranslationBatchPlan(row.ordinal, first, last, emptyList(), cues.subList(first, last + 1), emptyList(), 0)
+        }
+        return TranslationBatchPlanner().forRange(cues, first, last, row.ordinal, overhead)
+    }
 
     private fun usedHeapBytes(): Long = Runtime.getRuntime().let { it.totalMemory() - it.freeMemory() }
 

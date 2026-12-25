@@ -433,9 +433,9 @@ class SyncTextRepositoryTest {
         repository.setPresentationMode(secondResult.slotId, TextPresentationMode.SourceTarget)
         assertEquals(secondResult.resultId, database.syncTextDao().currentGeneratedResult(secondResult.slotId)?.resultId)
         assertEquals(TextPresentationMode.SourceTarget, repository.loadPresentation(secondResult.slotId)?.result?.presentationMode)
-        assertEquals("vortexcue-translation-v3", secondResult.policyRevision)
+        assertEquals("vortexcue-translation-v4", secondResult.policyRevision)
         assertEquals(
-            "0caef8f6f9f2a28e951196c67b8852c4307c9232596786549e7ea702e5352029",
+            "2f66de8e3eb70dc09a0f442343d7f2b43100a8efda01fe9536e2a45b1c983a6c",
             secondResult.systemPromptSha256,
         )
         assertEquals(
@@ -798,7 +798,11 @@ class SyncTextRepositoryTest {
     }
 
     private fun promptBytes(id: String): ByteArray {
-        val name = if (id == "system.v2") "translation_system_v2.md" else "translation_style_zh_cn_v3.md"
+        val name = when (id) {
+            "system.v3" -> "translation_system_v3.md"
+            "system.v2" -> "translation_system_v2.md"
+            else -> "translation_style_zh_cn_v3.md"
+        }
         return File("src/main/res/raw/$name").readBytes()
     }
 
@@ -1094,12 +1098,150 @@ class SyncTextTaskRunnerRecoveryTest {
         assertEquals(TranslationReasoningLevel.Low, adapter.preparationRequest?.reasoningLevel)
         assertTrue(adapter.preparationRequest?.userPrompt?.contains("TIMELINE") == true)
         assertTrue(adapter.lastRequest?.userPrompt?.contains("window-0") == true)
-        assertTrue(adapter.lastRequest?.userPrompt?.contains("content_mode: dialogue") == true)
+        assertFalse(requireNotNull(adapter.lastRequest).userPrompt.contains("SOURCE_CONTEXT"))
+        assertTrue(requireNotNull(adapter.lastRequest).userPrompt.contains("[1] window-0"))
         val attemptId = requireNotNull(database.syncTextDao().task(task.taskId)).currentAttemptId
         assertEquals(
             SourcePreparationCheckpointState.Completed.name,
             database.syncTextDao().sourcePreparation(attemptId)?.state,
         )
+    }
+
+    @Test
+    fun `repeated ASR loops stay in raw windows and a failed correction still publishes two validated batches`() = runBlocking {
+        val task = submitCombinedTask()
+        val engine = object : AsrEngine {
+            override suspend fun transcribe(request: AsrRequest): AsrWindowResult =
+                EventAsrEngine().transcribe(request).copy(
+                    segments = List(140) { index ->
+                        val text = when (index) {
+                            31 -> "あ".repeat(4093)
+                            59 -> "きら".repeat(2055)
+                            60, 61, 63, 65 -> "おやすみ".repeat(250)
+                            else -> "もう寝ましょう。$index"
+                        }
+                        AsrTimestampedToken(index * 600L, index * 600L + 500, text)
+                    },
+                )
+        }
+        val adapter = TestTranslationAdapter(preparationText = "invalid")
+        assertTrue(runner(engine, translationAdapter = adapter).runUntilIdle())
+        val dao = database.syncTextDao()
+        val completed = requireNotNull(dao.task(task.taskId))
+        assertEquals(GenerationTaskState.Completed.name, completed.state)
+        assertEquals(3, adapter.calls.get())
+        val preparation = requireNotNull(adapter.preparationRequest)
+        assertFalse(preparation.userPrompt.contains("あ".repeat(24)))
+        assertFalse(preparation.userPrompt.contains("cue-"))
+        assertEquals(SourcePreparationCheckpointState.DegradedError.name, dao.sourcePreparation(completed.currentAttemptId)?.state)
+        val original = requireNotNull(dao.asrWindows(completed.currentAttemptId).single().transcriptArtifactId)
+        val raw = textStorage.readArtifact(original).payload as TextArtifactPayload.Timeline
+        assertEquals(4093, raw.value.cues[31].text.length)
+        assertEquals(2, dao.translationBatches(completed.currentAttemptId).size)
+        val slot = dao.generatedSlotsForTarget(RunnerContentId, "zh-CN").single()
+        val result = requireNotNull(repository.loadPresentation(slot.slotId))
+        val target = requireNotNull(result.targetCues)
+        assertEquals("ああああ…", result.sourceCues[31].text)
+        assertEquals(140, target.size)
+        assertEquals(result.sourceCues.map { it.copy(text = "translated") }, target)
+        val selected = database.contentDao().textSelections(RunnerContentId).single().selectedTrackId
+        assertEquals(slot.slotId, database.contentDao().textTracks(RunnerContentId).single { it.trackId == selected }.generatedSlotId)
+    }
+
+    @Test
+    fun `refusal leaves original published and never schedules a format recovery`() = runBlocking {
+        val task = submitCombinedTask()
+        val adapter = TestTranslationAdapter(translationText = "[1] 抱歉，我无法翻译这段内容。")
+        assertTrue(runner(RecoveringAsrEngine(), translationAdapter = adapter).runUntilIdle())
+        val dao = database.syncTextDao()
+        assertEquals(GenerationTaskState.NeedsAttention.name, dao.task(task.taskId)?.state)
+        assertEquals(2, adapter.calls.get())
+        assertTrue(dao.generatedSlotsForTarget(RunnerContentId, "zh-CN").isEmpty())
+        val source = dao.generatedSlotsForTarget(RunnerContentId, null).single()
+        assertEquals("window-0", repository.loadPresentation(source.slotId)?.sourceCues?.single()?.text)
+    }
+
+    @Test
+    fun `v3 resume reuses validated split child and only pays for the remaining range`() = runBlocking {
+        val task = submitImportedTranslation(6)
+        val dao = database.syncTextDao()
+        val original = requireNotNull(repository.currentAttempt(task.taskId))
+        val policy = TranslationPolicyRegistry.forTesting(::promptBytes).resolve("zh-CN", version = 3)
+        dao.upsertAttempt(
+            original.copy(
+                policyId = policy.policyId,
+                policyVersion = policy.version,
+                policyRevision = policy.originRevision,
+                systemPromptSha256 = policy.systemPromptSha256,
+                requestSchemaVersion = policy.requestSchemaVersion,
+            ),
+        )
+        val adapter = TestTranslationAdapter { call ->
+            if (call == 1) throw capacityFailure()
+            if (call == 3) throw TranslationProtocolException(
+                category = GenerationErrorCategory.TemporaryNetwork,
+                retryable = false,
+                capacityExceeded = false,
+                message = "connection dropped",
+            )
+        }
+        val runner = runner(RecoveringAsrEngine(), translationAdapter = adapter)
+        assertTrue(runner.runUntilIdle())
+        val paid = dao.translationBatches(original.attemptId).single { it.state == "Completed" }
+        assertEquals(0, paid.firstCueIndex)
+        assertEquals(2, paid.lastCueIndex)
+        repository.resumeTask(task.taskId)
+        assertTrue(runner.runUntilIdle())
+        assertEquals(GenerationTaskState.Completed.name, dao.task(task.taskId)?.state)
+        assertEquals(4, adapter.calls.get())
+        assertEquals(1, dao.requestAttempts(original.attemptId).count { it.workUnitId == paid.batchId })
+        assertTrue(requireNotNull(adapter.lastRequest).userPrompt.contains("SOURCE_CONTEXT"))
+        val slot = dao.generatedSlotsForTarget(RunnerContentId, "zh-CN").single()
+        assertEquals(6, repository.loadPresentation(slot.slotId)?.targetCues?.size)
+    }
+
+    @Test
+    fun `capacity recursion stops at the shared ceiling before sending or resuming another child`() = runBlocking {
+        val task = submitImportedTranslation(32)
+        val adapter = TestTranslationAdapter { throw capacityFailure() }
+        val runner = runner(RecoveringAsrEngine(), translationAdapter = adapter)
+        assertTrue(runner.runUntilIdle())
+        val failed = requireNotNull(database.syncTextDao().task(task.taskId))
+        assertEquals(GenerationErrorCategory.TranslationBudget.name, failed.errorCategory)
+        assertEquals(4, adapter.calls.get())
+        repository.resumeTask(task.taskId)
+        assertTrue(runner.runUntilIdle())
+        assertEquals(4, adapter.calls.get())
+        assertTrue(database.syncTextDao().generatedSlotsForTarget(RunnerContentId, "zh-CN").isEmpty())
+    }
+
+    private fun capacityFailure() =
+        TranslationProtocolException(
+            category = GenerationErrorCategory.InvalidResponse,
+            retryable = false,
+            capacityExceeded = true,
+            httpStatus = 413,
+            message = "capacity exceeded",
+        )
+
+    private suspend fun submitImportedTranslation(count: Int): GenerationTaskSummary {
+        prepareTranslation()
+        val srt = (1..count).joinToString("\n\n") { n ->
+            val seconds = n.toString().padStart(2, '0')
+            "$n\n00:00:$seconds,000 --> 00:00:$seconds,800\n台詞$n"
+        }
+        val importer = TextImportCoordinator(
+            RuntimeEnvironment.getApplication(),
+            database,
+            textStorage,
+            inputReader = { srt.encodeToByteArray() },
+        )
+        val track = importer.importManual(
+            RunnerContentId,
+            TextTrackSlot.Primary,
+            SubtitleSourceRef(Uri.parse("content://test/local.srt"), "local.srt", "application/x-subrip"),
+        )
+        return repository.submitTranslationFromTrack(RunnerContentId, track.trackId, "zh-CN")
     }
 
     @Test
@@ -1460,7 +1602,7 @@ class SyncTextTaskRunnerRecoveryTest {
             policies = TranslationPolicyRegistry.forTesting(::promptBytes),
             sourcePreparationPolicies =
                 SourcePreparationPolicyRegistry.forTesting {
-                    File("src/main/res/raw/source_preparation_system_v2.md").readBytes()
+                    File("src/main/res/raw/source_preparation_system_v3.md").readBytes()
                 },
             rawResponses = rawResponses,
             textStorage = textStorage,
@@ -1536,7 +1678,11 @@ class SyncTextTaskRunnerRecoveryTest {
     }
 
     private fun promptBytes(id: String): ByteArray {
-        val name = if (id == "system.v2") "translation_system_v2.md" else "translation_style_zh_cn_v3.md"
+        val name = when (id) {
+            "system.v3" -> "translation_system_v3.md"
+            "system.v2" -> "translation_system_v2.md"
+            else -> "translation_style_zh_cn_v3.md"
+        }
         return File("src/main/res/raw/$name").readBytes()
     }
 
@@ -1698,7 +1844,11 @@ private class BoundaryStitchAsrEngine : AsrEngine {
     }
 }
 
-private class TestTranslationAdapter(private val beforeResponse: (Int) -> Unit = {}) : TranslationProtocolAdapter {
+private class TestTranslationAdapter(
+    private val preparationText: String = """{"patches":[]}""",
+    private val translationText: String? = null,
+    private val beforeResponse: (Int) -> Unit = {},
+) : TranslationProtocolAdapter {
     override val protocol = TranslationProtocol.Responses
     val calls = AtomicInteger(0)
     var preparationRequest: TranslationProviderRequest? = null
@@ -1710,25 +1860,7 @@ private class TestTranslationAdapter(private val beforeResponse: (Int) -> Unit =
         beforeResponse(calls.incrementAndGet())
         if (request.systemPrompt.contains("prepare ASR source subtitles")) {
             preparationRequest = request
-            val text =
-                """
-                {
-                  "patches": [],
-                  "source_context": {
-                    "style_profile": {
-                      "content_mode": "dialogue",
-                      "register": "casual",
-                      "politeness": null,
-                      "utterance_shape": "short turns",
-                      "preserve_traits": []
-                    },
-                    "entity_mentions": [],
-                    "alias_clusters": [],
-                    "addressing_functions": []
-                  }
-                }
-                """.trimIndent()
-            return response(request, text, "source-preparation-${calls.get()}")
+            return response(request, preparationText, "source-preparation-${calls.get()}")
         }
         lastRequest = request
         val translateOnly =
@@ -1739,7 +1871,7 @@ private class TestTranslationAdapter(private val beforeResponse: (Int) -> Unit =
             translateOnly.lineSequence().mapNotNull { line ->
                 Regex("""^\[([^]]+)]""").find(line)?.groupValues?.get(1)
             }.toList()
-        val text = ids.joinToString("\n") { id -> "[$id] translated" }
+        val text = translationText ?: ids.joinToString("\n") { id -> "[$id] translated" }
         return response(request, text, "translation-${calls.get()}")
     }
 

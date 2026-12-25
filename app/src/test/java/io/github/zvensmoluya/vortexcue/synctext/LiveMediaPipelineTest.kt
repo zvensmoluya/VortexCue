@@ -173,11 +173,13 @@ class LiveMediaPipelineTest {
                 streamResponses = true,
             )
         val policy = TranslationPolicyRegistry.forTesting(::loadLivePromptAsset).resolve(config.targetLanguage)
-        val plans = TranslationBatchPlanner().plan(sourceCues, policy.systemPrompt + policy.stylePrompt.orEmpty())
+        val plans = TranslationBatchPlanner().plan(AsrRepetitionGuard.compact(sourceCues), policy.systemPrompt + policy.stylePrompt.orEmpty())
+        val budget = TranslationRunBudget(plans.size, previousCalls = 0)
         return plans.map { plan ->
             TranslationBatchExecutor { systemPrompt, userPrompt ->
                 translation.translate(
                     protocol = config.translationProtocol,
+                    reserveAttempt = budget::reserve,
                     request =
                         TranslationProviderRequest(
                             endpoint = endpoint,

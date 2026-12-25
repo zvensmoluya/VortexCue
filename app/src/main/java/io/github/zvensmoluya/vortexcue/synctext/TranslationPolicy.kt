@@ -27,26 +27,33 @@ class PolicyIntegrityException(message: String) : IllegalStateException(message)
 class TranslationPolicyRegistry private constructor(
     private val loadAsset: (PromptAsset) -> ByteArray,
 ) {
-    fun resolve(targetLanguage: String): TranslationPolicy {
+    fun resolve(targetLanguage: String, version: Int = PolicyVersion): TranslationPolicy {
+        val legacy = version == 3
+        if (!legacy && version != PolicyVersion) throw PolicyIntegrityException("Unsupported translation policy")
         val normalized = LanguageTags.normalize(targetLanguage)
-        val system = verifiedAsset(SystemAsset)
+        val system = verifiedAsset(if (legacy) LegacySystemAsset else SystemAsset)
         val style = if (LanguageTags.isSimplifiedChinese(normalized)) verifiedAsset(SimplifiedChineseStyleAsset) else null
         return TranslationPolicy(
-            policyId =
-                if (style == null) GenericPolicyId else SimplifiedChinesePolicyId,
-            version = PolicyVersion,
-            originRevision = OriginRevision,
-            systemPromptId = SystemAsset.id,
+            policyId = if (style == null) "vortexcue.subtitle.generic.v$version" else "vortexcue.subtitle.zh-CN.v$version",
+            version = version,
+            originRevision = "vortexcue-translation-v$version",
+            systemPromptId = system.asset.id,
             systemPrompt = system.text,
             systemPromptSha256 = system.sha256,
             stylePromptId = style?.asset?.id,
             stylePrompt = style?.text,
             stylePromptSha256 = style?.sha256,
+            requestSchemaVersion = if (legacy) 1 else 2,
+            batchPolicyId = "body_first_120_v3",
+            contextPolicyId = if (legacy) "readonly_source_context_80_40_v2" else "adjacent_source_v3",
+            validationPolicyId = if (legacy) "strict_ids_v1" else "request_numbers_v2",
+            recoveryPolicyId = "bounded_recovery_v2",
         )
     }
 
     fun verifyAll() {
         verifiedAsset(SystemAsset)
+        verifiedAsset(LegacySystemAsset)
         verifiedAsset(SimplifiedChineseStyleAsset)
     }
 
@@ -65,12 +72,16 @@ class TranslationPolicyRegistry private constructor(
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     companion object {
-        const val OriginRevision = "vortexcue-translation-v3"
-        const val PolicyVersion = 3
-        const val GenericPolicyId = "vortexcue.subtitle.generic.v3"
-        const val SimplifiedChinesePolicyId = "vortexcue.subtitle.zh-CN.v3"
+        const val PolicyVersion = 4
+        const val OriginRevision = "vortexcue-translation-v$PolicyVersion"
 
         private val SystemAsset =
+            PromptAsset(
+                id = "system.v3",
+                resourceId = R.raw.translation_system_v3,
+                sha256 = "2f66de8e3eb70dc09a0f442343d7f2b43100a8efda01fe9536e2a45b1c983a6c",
+            )
+        private val LegacySystemAsset =
             PromptAsset(
                 id = "system.v2",
                 resourceId = R.raw.translation_system_v2,

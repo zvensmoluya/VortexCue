@@ -12,6 +12,11 @@ data class TranslationBatchPlan(
     val translateOnly: List<SubtitleCue>,
     val contextAfter: List<SubtitleCue>,
     val estimatedInputTokens: Int,
+    val estimatedOutputTokens: Int = 0,
+    internal val promptTokens: Int = 0,
+    // Keep only the candidate windows so a split and a resumed range select identical neighbours.
+    internal val beforeCandidates: List<SubtitleCue> = contextBefore,
+    internal val afterCandidates: List<SubtitleCue> = contextAfter,
 )
 
 object CueIdNormalizer {
@@ -37,43 +42,98 @@ object CueIdNormalizer {
     private val CueId = Regex("[A-Za-z0-9_.:-]{1,128}")
 }
 
+class TranslationBudgetExceededException(message: String) : IllegalArgumentException(message)
+
 class TranslationBatchPlanner(
     private val maxBatchCues: Int = 120,
-    private val maxEstimatedInputTokens: Int = 12_000,
+    private val maxEstimatedInputTokens: Int = DefaultInputLimit,
     private val contextBeforeCount: Int = 80,
     private val contextAfterCount: Int = 40,
+    private val targetOutputTokens: Int = 4_096,
 ) {
+    init {
+        require(maxBatchCues > 0 && maxEstimatedInputTokens > 0 && targetOutputTokens > 0)
+        require(contextBeforeCount >= 0 && contextAfterCount >= 0)
+    }
+
     fun plan(cues: List<SubtitleCue>, promptOverhead: String = ""): List<TranslationBatchPlan> {
         val normalized = CueIdNormalizer.normalize(cues)
-        val batches = mutableListOf<TranslationBatchPlan>()
-        var start = 0
-        while (start < normalized.size) {
-            var endExclusive = minOf(normalized.size, start + maxBatchCues)
-            var estimate = Int.MAX_VALUE
-            while (endExclusive > start) {
-                val before = normalized.subList(maxOf(0, start - contextBeforeCount), start)
-                val target = normalized.subList(start, endExclusive)
-                val after = normalized.subList(endExclusive, minOf(normalized.size, endExclusive + contextAfterCount))
-                estimate = estimateTokens(promptOverhead, before, target, after)
-                if (estimate <= maxEstimatedInputTokens || endExclusive == start + 1) break
-                endExclusive -= maxOf(1, (endExclusive - start) / 4)
+        val promptTokens = estimatePromptTokens(promptOverhead)
+        val available = maxEstimatedInputTokens.toLong() - ProtocolTokens - promptTokens
+        val costs = IntArray(normalized.size) { estimatePromptTokens(normalized[it].text) }
+
+        // Greedy packing gives the fewest contiguous batches at a given output target.
+        // A single indivisible cue may exceed that target, but never the input limit.
+        fun cuts(outputTarget: Int): List<Int> {
+            val ends = mutableListOf<Int>()
+            var first = 0
+            var input = 0L
+            var output = 0L
+            costs.forEachIndexed { index, textTokens ->
+                val rowInput = textTokens.toLong() + NumberedRowTokens
+                val rowOutput = outputTokens(textTokens)
+                if (rowInput > available) throw overBudget(index, index)
+                if (index > first &&
+                    (index - first >= maxBatchCues || input + rowInput > available || output + rowOutput > outputTarget)
+                ) {
+                    ends += index
+                    first = index
+                    input = 0L
+                    output = 0L
+                }
+                input += rowInput
+                output += rowOutput
             }
-            val before = normalized.subList(maxOf(0, start - contextBeforeCount), start).toList()
-            val target = normalized.subList(start, endExclusive).toList()
-            val after = normalized.subList(endExclusive, minOf(normalized.size, endExclusive + contextAfterCount)).toList()
-            batches +=
-                TranslationBatchPlan(
-                    ordinal = batches.size,
-                    firstCueIndex = start,
-                    lastCueIndex = endExclusive - 1,
-                    contextBefore = before,
-                    translateOnly = target,
-                    contextAfter = after,
-                    estimatedInputTokens = estimate,
-                )
-            start = endExclusive
+            ends += normalized.size
+            return ends
         }
-        return batches
+
+        // Balance concurrent workers by reducing the longest expected output without adding calls.
+        var ends = cuts(targetOutputTokens)
+        var low = 1
+        var high = targetOutputTokens
+        while (ends.size > 1 && low < high) {
+            val mid = low + (high - low) / 2
+            val candidate = cuts(mid)
+            if (candidate.size <= ends.size) {
+                high = mid
+                ends = candidate
+            } else {
+                low = mid + 1
+            }
+        }
+        return ends.mapIndexed { ordinal, end ->
+            val first = if (ordinal == 0) 0 else ends[ordinal - 1]
+            range(normalized, first, end - 1, ordinal, promptTokens)
+        }
+    }
+
+    /** Rebuild a persisted inclusive range from the same normalized source, without repartitioning it. */
+    fun forRange(
+        cues: List<SubtitleCue>,
+        first: Int,
+        last: Int,
+        ordinal: Int,
+        promptOverhead: String,
+    ): TranslationBatchPlan = range(cues, first, last, ordinal, estimatePromptTokens(promptOverhead))
+
+    private fun range(
+        cues: List<SubtitleCue>,
+        first: Int,
+        last: Int,
+        ordinal: Int,
+        promptTokens: Int,
+    ): TranslationBatchPlan {
+        require(first in cues.indices && last in first..cues.lastIndex) { "Invalid translation range" }
+        if (last - first >= maxBatchCues) throw overBudget(first, last)
+        return batch(
+            first,
+            ordinal,
+            promptTokens,
+            cues.subList(first, last + 1).toList(),
+            cues.subList(maxOf(0, first - contextBeforeCount), first).toList(),
+            cues.subList(last + 1, last + 1 + minOf(contextAfterCount, cues.lastIndex - last)).toList(),
+        )
     }
 
     fun split(plan: TranslationBatchPlan): Pair<TranslationBatchPlan, TranslationBatchPlan> {
@@ -82,38 +142,91 @@ class TranslationBatchPlanner(
         val leftTarget = plan.translateOnly.take(midpoint)
         val rightTarget = plan.translateOnly.drop(midpoint)
         val left =
-            plan.copy(
-                lastCueIndex = plan.firstCueIndex + midpoint - 1,
-                translateOnly = leftTarget,
-                contextAfter = (rightTarget + plan.contextAfter).take(contextAfterCount),
-                estimatedInputTokens = estimateTokens("", plan.contextBefore, leftTarget, rightTarget + plan.contextAfter),
+            batch(
+                plan.firstCueIndex,
+                plan.ordinal,
+                plan.promptTokens,
+                leftTarget,
+                plan.beforeCandidates,
+                (rightTarget + plan.afterCandidates).take(contextAfterCount),
             )
         val right =
-            plan.copy(
-                firstCueIndex = plan.firstCueIndex + midpoint,
-                translateOnly = rightTarget,
-                contextBefore = (plan.contextBefore + leftTarget).takeLast(contextBeforeCount),
-                estimatedInputTokens = estimateTokens("", plan.contextBefore + leftTarget, rightTarget, plan.contextAfter),
+            batch(
+                plan.firstCueIndex + midpoint,
+                plan.ordinal,
+                plan.promptTokens,
+                rightTarget,
+                (plan.beforeCandidates + leftTarget).takeLast(contextBeforeCount),
+                plan.afterCandidates,
             )
         return left to right
     }
 
-    private fun estimateTokens(
-        overhead: String,
-        before: List<SubtitleCue>,
+    private fun batch(
+        first: Int,
+        ordinal: Int,
+        promptTokens: Int,
         target: List<SubtitleCue>,
+        before: List<SubtitleCue>,
         after: List<SubtitleCue>,
-    ): Int {
-        val text = buildString {
-            append(overhead)
-            (before + target + after).forEach { cue ->
-                append(cue.stableId)
-                append(cue.text)
-            }
+    ): TranslationBatchPlan {
+        var body = 0L
+        var output = 0L
+        target.forEach { cue ->
+            val tokens = estimatePromptTokens(cue.text)
+            body += tokens.toLong() + NumberedRowTokens
+            output += outputTokens(tokens)
         }
-        val ascii = text.count { it.code < 128 }
-        val nonAscii = text.length - ascii
-        return (ascii + 3) / 4 + nonAscii + 64
+        val base = promptTokens + body + ProtocolTokens
+        val last = first + target.lastIndex
+        if (base > maxEstimatedInputTokens) throw overBudget(first, last)
+
+        // Across any partition, the total context cost cannot exceed the total numbered source.
+        // Grow contiguous windows outwards, alternating sides. Stop at the first line that won't fit.
+        val allowance = minOf(body, maxEstimatedInputTokens - base)
+        var remaining = allowance
+        var keptBefore = 0
+        var keptAfter = 0
+        fun fits(cue: SubtitleCue): Boolean {
+            val cost = estimatePromptTokens(cue.text).toLong() + 1
+            if (cost > remaining) return false
+            remaining -= cost
+            return true
+        }
+        for (distance in 0 until maxOf(before.size, after.size)) {
+            if (keptBefore == distance && distance < before.size && fits(before[before.lastIndex - distance])) keptBefore++
+            if (keptAfter == distance && distance < after.size && fits(after[distance])) keptAfter++
+            if (keptBefore <= distance && keptAfter <= distance) break
+        }
+        return TranslationBatchPlan(
+            ordinal = ordinal,
+            firstCueIndex = first,
+            lastCueIndex = last,
+            contextBefore = before.takeLast(keptBefore),
+            translateOnly = target,
+            contextAfter = after.take(keptAfter),
+            estimatedInputTokens = (base + allowance - remaining).toInt(),
+            estimatedOutputTokens = output.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            promptTokens = promptTokens,
+            beforeCandidates = before,
+            afterCandidates = after,
+        )
+    }
+
+    private fun overBudget(first: Int, last: Int) =
+        TranslationBudgetExceededException("Translation range $first..$last exceeds the input or cue budget")
+
+    companion object {
+        const val DefaultInputLimit = 12_000
+        private const val ProtocolTokens = 128
+        private const val NumberedRowTokens = 5
+
+        private fun outputTokens(textTokens: Int) = (6L * textTokens + 4) / 5 + NumberedRowTokens
+
+        fun estimatePromptTokens(text: String): Int {
+            val ascii = text.count { it.code < 128 }
+            return text.length - ascii + ((ascii + 2L) / 3).toInt()
+        }
     }
 }
 
@@ -123,6 +236,16 @@ enum class TranslationPromptMode {
     Repair,
 }
 
+/** Request numbers never become timeline IDs. Repairs keep the original batch's numbers. */
+internal fun TranslationBatchPlan.requestRows(policy: TranslationPolicy): TranslationBatchPlan {
+    if (policy.requestSchemaVersion == 1) return this
+    return copy(
+        translateOnly = translateOnly.mapIndexed { index, cue -> cue.copy(stableId = (index + 1).toString()) },
+        contextBefore = contextBefore.map { it.copy(stableId = null) },
+        contextAfter = contextAfter.map { it.copy(stableId = null) },
+    )
+}
+
 object TranslationPromptRenderer {
     fun render(
         plan: TranslationBatchPlan,
@@ -130,7 +253,7 @@ object TranslationPromptRenderer {
         targetLanguage: String,
         mode: TranslationPromptMode,
         repairIds: Set<String> = emptySet(),
-        sourceContext: SourceContext = SourceContext.Empty,
+        sourceContext: SourceContext? = null,
     ): String {
         val translate =
             if (mode == TranslationPromptMode.Repair) {
@@ -150,8 +273,10 @@ object TranslationPromptRenderer {
             if (mode == TranslationPromptMode.Repair) {
                 appendLine("REPAIR: Return only the listed failed ids. Do not rewrite successful ids.")
             }
-            appendLine("SOURCE_CONTEXT")
-            appendLine(SourceContextPromptRenderer.render(sourceContext))
+            if (sourceContext != null) {
+                appendLine("SOURCE_CONTEXT")
+                appendLine(SourceContextPromptRenderer.render(sourceContext))
+            }
             appendSection("CONTEXT_BEFORE", plan.contextBefore)
             appendSection("TRANSLATE_ONLY", translate)
             appendSection("CONTEXT_AFTER", plan.contextAfter)
@@ -164,9 +289,7 @@ object TranslationPromptRenderer {
             appendLine("(none)")
         } else {
             cues.forEach { cue ->
-                append('[')
-                append(requireNotNull(cue.stableId))
-                append("] ")
+                cue.stableId?.let { append("[$it] ") }
                 appendLine(cue.text.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ').trim())
             }
         }
@@ -183,6 +306,7 @@ enum class TranslationValidationIssueCode {
     EmptyTranslation,
     ExtremeOutput,
     ProtocolMarker,
+    Refusal,
 }
 
 data class TranslationValidationIssue(
@@ -201,6 +325,15 @@ data class TranslationValidationResult(
 }
 
 object TranslationResponseValidator {
+    // Keep ordinary apologies in dialogue. Only reject a refusal to perform the translation task.
+    private val refusal =
+        Regex(
+            """^(?:(?:很抱歉|抱歉|对不起|非常抱歉|很遺憾|抱歉了)[，,。！!\s]*)?(?:但[是]?|不过)?(?:我|我们)?(?:不能|无法|無法|没法|不便).{0,32}(?:翻译|翻譯|译成|译为)""" +
+                """|^(?:i(?:'m|’m| am) sorry[,.!\s]*|sorry[,.!\s]*)?(?:but\s+)?i (?:can['’]t|cannot|am unable to) """ +
+                """(?:help (?:you )?(?:with )?)?(?:translate|provide (?:a |the )?translation|assist with (?:this|that) (?:request|translation))\b""",
+            RegexOption.IGNORE_CASE,
+        )
+
     private val numberedLine = Regex("^\\[([A-Za-z0-9_.:-]{1,128})]\\s*(.*)$")
     private val alternateNumericLine = Regex("^\\(?\\s*(\\d+)\\s*\\)?\\s*[:：.)、-]\\s*(.*)$")
     private val protocolMarker =
@@ -225,6 +358,9 @@ object TranslationResponseValidator {
             if (trimmed.isEmpty()) return@forEach
             val primary = numberedLine.matchEntire(trimmed)
             val alternate = alternateNumericLine.matchEntire(trimmed)
+            if (refusal.containsMatchIn(primary?.groupValues?.get(2)?.trim() ?: alternate?.groupValues?.get(2)?.trim() ?: trimmed)) {
+                return TranslationValidationResult(emptyMap(), listOf(TranslationValidationIssue(TranslationValidationIssueCode.Refusal)))
+            }
             if (primary != null) {
                 val returnedId = primary.groupValues[1]
                 val normalizedId =
@@ -310,20 +446,30 @@ class TranslationBatchExecutor(
         maxFollowUpCalls: Int = DefaultMaxFollowUpCalls,
     ): TranslationBatchOutput {
         require(maxFollowUpCalls >= 0) { "Translation follow-up call limit must not be negative" }
+        val rows = plan.requestRows(policy)
         val rawResponses = mutableListOf<ByteArray>()
         val usages = mutableListOf<UsageRecord>()
         suspend fun call(mode: TranslationPromptMode, repairIds: Set<String> = emptySet()): TranslationProviderResponse {
             val system = listOfNotNull(policy.systemPrompt, policy.stylePrompt).joinToString("\n\n")
             val prompt =
                 TranslationPromptRenderer.render(
-                    plan,
+                    rows,
                     sourceLanguage,
                     targetLanguage,
                     mode,
                     repairIds,
-                    sourceContext,
+                    sourceContext.takeIf { policy.requestSchemaVersion == 1 },
                 )
+            // Include formatting and recovery instructions, also for restored legacy batches.
+            if (TranslationBatchPlanner.estimatePromptTokens(system) + TranslationBatchPlanner.estimatePromptTokens(prompt) >
+                TranslationBatchPlanner.DefaultInputLimit
+            ) {
+                throw TranslationBudgetExceededException("Rendered translation request exceeds the input budget")
+            }
             return request(system, prompt).also {
+                if (it.refused) {
+                    throw TranslationOutputException(listOf(TranslationValidationIssue(TranslationValidationIssueCode.Refusal)))
+                }
                 rawResponses += it.rawResponse
                 usages += it.usage
             }
@@ -332,13 +478,13 @@ class TranslationBatchExecutor(
         var formatRecoveryCount = 0
         var followUpCalls = 0
         var response = call(TranslationPromptMode.Translate)
-        var validation = TranslationResponseValidator.validate(plan, response.text)
+        var validation = TranslationResponseValidator.validate(rows, response.text)
         var normalizedIdCount = validation.normalizedIdCount
         if (validation.hasFormatFailure() && followUpCalls < maxFollowUpCalls) {
             formatRecoveryCount = 1
             followUpCalls += 1
             response = call(TranslationPromptMode.FormatRecovery)
-            validation = TranslationResponseValidator.validate(plan, response.text)
+            validation = TranslationResponseValidator.validate(rows, response.text)
             normalizedIdCount = validation.normalizedIdCount
         }
 
@@ -349,7 +495,7 @@ class TranslationBatchExecutor(
         ) {
             val failedIds = validation.issues.mapNotNull { it.cueId.takeIf { _ -> it.repairable } }.toSet()
             val repairResponse = call(TranslationPromptMode.Repair, failedIds)
-            val repairPlan = plan.copy(translateOnly = plan.translateOnly.filter { it.stableId in failedIds })
+            val repairPlan = rows.copy(translateOnly = rows.translateOnly.filter { it.stableId in failedIds })
             val repairValidation = TranslationResponseValidator.validate(repairPlan, repairResponse.text)
             if (!repairValidation.isValid) {
                 throw TranslationOutputException(repairValidation.issues, repairValidation.normalizedIdCount)
@@ -358,16 +504,16 @@ class TranslationBatchExecutor(
             repairCount = 1
             followUpCalls += 1
             val merged = validation.rows.toMutableMap().apply { putAll(repairValidation.rows) }
-            val synthetic = plan.translateOnly.joinToString("\n") { cue ->
+            val synthetic = rows.translateOnly.joinToString("\n") { cue ->
                 "[${cue.stableId}] ${merged[cue.stableId].orEmpty()}"
             }
-            validation = TranslationResponseValidator.validate(plan, synthetic)
+            validation = TranslationResponseValidator.validate(rows, synthetic)
         }
         if (!validation.isValid) throw TranslationOutputException(validation.issues, validation.normalizedIdCount)
 
         val targetCues =
-            plan.translateOnly.map { source ->
-                source.copy(text = requireNotNull(validation.rows[source.stableId]))
+            plan.translateOnly.mapIndexed { index, source ->
+                source.copy(text = requireNotNull(validation.rows[rows.translateOnly[index].stableId]))
             }
         return TranslationBatchOutput(
             targetCues = targetCues,

@@ -41,16 +41,16 @@ class TranslationPolicyEngineTest {
         val plans = TranslationBatchPlanner().plan(cues)
 
         assertEquals(3, plans.size)
-        assertEquals(120, plans[0].translateOnly.size)
+        assertEquals(cues, plans.flatMap { it.translateOnly })
         assertEquals(40, plans[0].contextAfter.size)
         assertEquals(80, plans[1].contextBefore.size)
-        assertEquals(10, plans[1].contextAfter.size)
+        assertEquals(40, plans[1].contextAfter.size)
         assertEquals(80, plans[2].contextBefore.size)
         assertTrue(plans.all { it.translateOnly.size <= 120 })
 
         val prompt =
             TranslationPromptRenderer.render(
-                plans[1],
+                plans[1].requestRows(TranslationPolicyRegistry.forTesting(::promptBytes).resolve("zh-CN")),
                 sourceLanguage = "en",
                 targetLanguage = "zh-CN",
                 mode = TranslationPromptMode.Translate,
@@ -58,7 +58,10 @@ class TranslationPolicyEngineTest {
         assertTrue(prompt.contains("CONTEXT_BEFORE"))
         assertTrue(prompt.contains("TRANSLATE_ONLY"))
         assertTrue(prompt.contains("CONTEXT_AFTER"))
-        assertTrue(prompt.contains("[${plans[1].contextBefore.first().stableId}] source-40"))
+        assertTrue(prompt.contains("CONTEXT_BEFORE\n${plans[1].contextBefore.first().text}"))
+        assertTrue(prompt.contains("TRANSLATE_ONLY\n[1] ${plans[1].translateOnly.first().text}"))
+        assertFalse(prompt.contains("cue-"))
+        assertFalse(prompt.contains("SOURCE_CONTEXT"))
     }
 
     @Test
@@ -188,6 +191,78 @@ class TranslationPolicyEngineTest {
         assertEquals("repaired", result.targetCues.last().text)
     }
 
+    @Test
+    fun `short numbers remain local to each batch and repair keeps the original number`() = runBlocking {
+        val plan = singlePlan(10)
+        val policy = TranslationPolicyRegistry.forTesting(::promptBytes).resolve("zh-CN")
+        val prompts = mutableListOf<String>()
+        val output = TranslationBatchExecutor { _, prompt ->
+            prompts += prompt
+            val text =
+                if (prompts.size == 1) {
+                    (10 downTo 1).filterNot { it == 7 }.joinToString("\n") { "[$it] line-$it" }
+                } else {
+                    "[7] line-7"
+                }
+            response(text)
+        }.execute(plan, policy, "ja", "zh-CN")
+
+        assertEquals(2, prompts.size)
+        assertTrue(prompts.none { it.contains("cue-") || it.contains("SOURCE_CONTEXT") })
+        assertEquals("[7] source-6", prompts.last().substringAfter("TRANSLATE_ONLY\n").substringBefore("\nCONTEXT_AFTER"))
+        assertEquals(plan.translateOnly.mapIndexed { i, c -> c.copy(text = "line-${i + 1}") }, output.targetCues)
+    }
+
+    @Test
+    fun `numbered or bare refusals stop without a second paid call but apologies in dialogue pass`() = runBlocking {
+        val policy = TranslationPolicyRegistry.forTesting(::promptBytes).resolve("zh-CN")
+        for (answer in listOf(
+            response("抱歉，我无法翻译这段内容。"),
+            response("[1] 对不起，我不能提供这类内容的翻译。"),
+            response("I'm sorry, but I can't translate this passage."),
+            response("").copy(refused = true),
+        )) {
+            var calls = 0
+            val failure = runCatching {
+                TranslationBatchExecutor { _, _ ->
+                    calls++
+                    answer
+                }.execute(singlePlan(1), policy, "ja", "zh-CN")
+            }.exceptionOrNull()
+            assertEquals(TranslationValidationIssueCode.Refusal, (failure as TranslationOutputException).issues.single().code)
+            assertEquals(1, calls)
+        }
+        val valid = TranslationBatchExecutor { _, _ -> response("[1] 对不起，我不能答应你。") }
+            .execute(singlePlan(1), policy, "ja", "zh-CN")
+        assertEquals("对不起，我不能答应你。", valid.targetCues.single().text)
+    }
+
+    @Test
+    fun `restored v3 requests retain their stable ID contract`() = runBlocking {
+        val policy = TranslationPolicyRegistry.forTesting(::promptBytes).resolve("zh", version = 3)
+        val plan = singlePlan(1)
+        val id = plan.translateOnly.single().stableId
+        val result = TranslationBatchExecutor { _, prompt ->
+            assertTrue(prompt.contains("SOURCE_CONTEXT"))
+            assertTrue(prompt.contains("[$id] source-0"))
+            response("[$id] translated")
+        }.execute(plan, policy, "ja", "zh")
+        assertEquals(id, result.targetCues.single().stableId)
+    }
+
+    @Test
+    fun `resumed attempts share the original request ceiling and reject inflated pending ranges`() {
+        val budget = TranslationRunBudget(plannedBatches = 2, previousCalls = 4)
+        assertTrue(runCatching { budget.checkPending(94) }.exceptionOrNull() is TranslationBudgetExceededException)
+        budget.checkPending(2)
+        budget.reserve()
+        budget.reserve()
+        assertTrue(runCatching { budget.reserve() }.exceptionOrNull() is TranslationBudgetExceededException)
+    }
+
+    private fun response(text: String) =
+        TranslationProviderResponse(text, UsageRecord(), text.toByteArray(), 200, 1L, text.length.toLong(), null, "https://example.test")
+
     private fun singlePlan(size: Int): TranslationBatchPlan =
         TranslationBatchPlanner(maxBatchCues = size).plan((0 until size).map(::cue)).single()
 
@@ -210,6 +285,7 @@ class TranslationPolicyEngineTest {
         val name =
             when (id) {
                 "system.v2" -> "translation_system_v2.md"
+                "system.v3" -> "translation_system_v3.md"
                 "style.zh-CN.v3" -> "translation_style_zh_cn_v3.md"
                 else -> error("Unexpected prompt $id")
             }

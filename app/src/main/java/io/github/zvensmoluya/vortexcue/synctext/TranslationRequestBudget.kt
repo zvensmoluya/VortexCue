@@ -4,6 +4,23 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+/** Shared across workers, repairs, capacity splits and transport retries for one translation attempt. */
+internal class TranslationRunBudget(plannedBatches: Int, previousCalls: Int) {
+    private var remaining = 2L * plannedBatches + 2L - previousCalls
+
+    fun checkPending(count: Int) {
+        if (count > 0 && count > remaining) {
+            throw TranslationBudgetExceededException("Translation request limit reached")
+        }
+    }
+
+    @Synchronized
+    fun reserve() {
+        checkPending(1)
+        remaining--
+    }
+}
+
 class TranslationRequestBudget(maxParallelRequests: Int = 4) {
     private val mutex = Mutex()
     private val cooldownMutex = Mutex()

@@ -52,20 +52,37 @@ through the production gateway. It does not score translation style.
 
 ## Run the source-preparation contract
 
-`LiveSourcePreparationTest` sends a small Japanese timeline containing marked sound events and an
-isolated Whisper-style pollution phrase through the production translation gateway with reasoning
-disabled. It validates the dedicated prompt, strict JSON parser, deterministic policy patches,
-model patch application, and compact `SourceContext` output. It uses only the translation provider
-configuration above.
+`LiveSourcePreparationTest` makes one paid request using the translation provider configuration
+above and the production `Low` reasoning setting. The input is a short Japanese transcript. The
+probe checks that local rules remove the marked `*Sigh*` and `*Humming*` events, the model drops
+an unrelated closing phrase, and every other cue retains its text, ID and timing.
 
 ```powershell
 $env:VORTEX_LIVE_TEST="1"
 .\gradlew.bat :app:testDebugUnitTest --tests "*LiveSourcePreparationTest"
 ```
 
-This is a paid behavioral fixture, not a broad accuracy benchmark. The expected outcome is that
-marked `*Sigh*` / `*Humming*` cues and the contextually unrelated closing phrase do not enter the
-published source timeline.
+All three preparation probes compact long ASR repetitions locally and number the cues from 1.
+They send the ordered text and flags without timestamps or persistent IDs. The model returns a
+JSON object containing only a `patches` array. An unchanged transcript uses `{"patches":[]}`.
+The parser maps each integer `cue_id` back to a stable ID before applying `DROP` or `REPLACE`.
+The probes disable network retries for preparation and fail on a rejected request or invalid response.
+
+### Check an exported ASR transcript
+
+With `VORTEX_LIVE_TEST=1` and `VORTEX_LIVE_SOURCE_SRT` set, select **one** of the following paid
+tests using the Gradle filter above. Each sends the full transcript to the translation provider.
+Use only text approved for upload. `VORTEX_LIVE_SOURCE_REASONING` controls preparation for these
+two tests and defaults to `Low`.
+
+- `LiveRealSourcePreparationTest` checks corrections only. It saves the raw response and a report
+  with applied edits, unchanged suspicious phrases and provider usage.
+- `LiveRealFullPipelineTest` also translates the prepared cues with reasoning off. It checks cue
+  alignment and saves a bilingual SRT and a report with batch counts, repairs and usage by stage.
+  Translation retries and repairs share the request budget of twice the initial batch count plus two.
+
+Both reports count cues with locally compacted repetitions. The files under
+`app/build/reports/live-provider/` may contain private text. Keep them out of Git.
 
 Android device testing remains necessary for media URI access, audio extraction, Room recovery,
 network consent, background execution, and process restart behavior.

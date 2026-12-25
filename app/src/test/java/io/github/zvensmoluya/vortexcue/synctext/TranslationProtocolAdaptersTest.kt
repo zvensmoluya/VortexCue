@@ -62,7 +62,84 @@ class TranslationProtocolAdaptersTest {
             val response = adapter.translate(request(server.url("/").toString()))
 
             assertEquals("", response.text)
+            assertFalse(response.refused)
             assertEquals(1L, response.usage.totalTokens)
+        }
+    }
+
+    @Test
+    fun `responses preserves structured refusals in JSON and either stream event shape`() = runBlocking {
+        val refusal =
+            """{"output":[{"type":"message","content":[{"type":"refusal","refusal":"Declined"}]}],"usage":{"total_tokens":12}}"""
+        MockWebServer().use { server ->
+            server.start()
+            val adapter = ResponsesTranslationAdapter(BoundedHttpExecutor(testClient()))
+            val req = request(server.url("/").toString())
+            server.enqueue(MockResponse(body = refusal))
+            server.enqueue(MockResponse(body = refusal))
+            server.enqueue(
+                MockResponse(
+                    headers = headersOf("Content-Type", "text/event-stream"),
+                    body =
+                        """
+                        data: {"type":"response.refusal.delta","delta":"Declined"}
+
+                        data: {"type":"response.completed","response":{"usage":{"total_tokens":12}}}
+
+                        """.trimIndent(),
+                ),
+            )
+            server.enqueue(
+                MockResponse(
+                    headers = headersOf("Content-Type", "text/event-stream"),
+                    body = "data: {\"type\":\"response.completed\",\"response\":$refusal}\n\n",
+                ),
+            )
+            val full = adapter.translate(req)
+            val fallback = adapter.translateStreaming(req)
+            val activity = mutableListOf<TranslationStreamActivity>()
+            val delta = adapter.translateStreaming(req, activity::add)
+            val completed = adapter.translateStreaming(req)
+
+            assertTrue(activity.isEmpty())
+            for (response in listOf(full, fallback, delta, completed)) {
+                assertTrue(response.refused)
+                assertEquals("", response.text)
+                assertEquals(12L, response.usage.totalTokens)
+            }
+        }
+    }
+
+    @Test
+    fun `chat preserves structured refusals in JSON and streaming even after the usage trailer`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val adapter = ChatCompletionsTranslationAdapter(BoundedHttpExecutor(testClient()))
+            val req = request(server.url("/").toString())
+            server.enqueue(
+                MockResponse(
+                    body = """{"choices":[{"message":{"content":null,"refusal":"Declined"}}],"usage":{"total_tokens":12}}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse(
+                    headers = headersOf("Content-Type", "text/event-stream"),
+                    body =
+                        """
+                        data: {"choices":[{"delta":{"refusal":"Declined"}}]}
+
+                        data: {"choices":[],"usage":{"total_tokens":12}}
+
+                        data: [DONE]
+
+                        """.trimIndent(),
+                ),
+            )
+            for (response in listOf(adapter.translate(req), adapter.translateStreaming(req))) {
+                assertTrue(response.refused)
+                assertEquals("", response.text)
+                assertEquals(12L, response.usage.totalTokens)
+            }
         }
     }
 
@@ -93,7 +170,7 @@ class TranslationProtocolAdaptersTest {
                     adapter = { ChatCompletionsTranslationAdapter(it) },
                     authName = "Authorization",
                     authValue = "Bearer test-key",
-                    response = """{"choices":[{"message":{"content":"[cue-1] one"}}],"usage":{"prompt_tokens":7,"completion_tokens":8,"total_tokens":15}}""",
+                    response = """{"choices":[{"message":{"content":"[cue-1] one","refusal":null}}],"usage":{"prompt_tokens":7,"completion_tokens":8,"total_tokens":15}}""",
                     expectedInput = 7L,
                     expectedOutput = 8L,
                 ),
@@ -122,6 +199,7 @@ class TranslationProtocolAdaptersTest {
                 assertEquals(case.authValue, recorded.headers[case.authName])
                 assertEquals("VortexCue-Test/1", recorded.headers["User-Agent"])
                 assertEquals("[cue-1] one", response.text)
+                assertFalse(response.refused)
                 assertEquals(case.expectedInput, response.usage.inputTokens)
                 assertEquals(case.expectedOutput, response.usage.outputTokens)
                 assertTrue(response.requestBytes > 0L)
@@ -143,7 +221,7 @@ class TranslationProtocolAdaptersTest {
                     headers = headersOf("Content-Type", "text/event-stream"),
                     body =
                         """
-                        data: {"choices":[{"delta":{"content":"[cue-1] "}}]}
+                        data: {"choices":[{"delta":{"content":"[cue-1] ","refusal":null}}]}
 
                         data: {"choices":[{"delta":{"content":"one"}}]}
 
@@ -161,6 +239,7 @@ class TranslationProtocolAdaptersTest {
 
             assertEquals("/chat/completions", recorded.target)
             assertEquals("[cue-1] one", response.text)
+            assertFalse(response.refused)
             assertEquals(7L, response.usage.inputTokens)
             assertEquals(8L, response.usage.outputTokens)
             val body = requireNotNull(recorded.body).utf8()
@@ -237,6 +316,7 @@ class TranslationProtocolAdaptersTest {
 
                 assertTrue(recorded.target.startsWith(case.expectedPath))
                 assertEquals("[cue-1] one", response.text)
+                assertFalse(response.refused)
                 assertEquals(case.input, response.usage.inputTokens)
                 assertEquals(case.output, response.usage.outputTokens)
             }
@@ -667,6 +747,7 @@ class TranslationProtocolAdaptersTest {
     @Test
     fun `gateway retries temporary failures at most three times`() = runBlocking {
         var calls = 0
+        var reservations = 0
         var wallClockMs = 1_000L
         var elapsedClockMs = 500L
         val waits = mutableListOf<Long>()
@@ -707,15 +788,49 @@ class TranslationProtocolAdaptersTest {
             gateway.translate(
                 TranslationProtocol.Responses,
                 request("https://example.test/v1/responses"),
+                reserveAttempt = { reservations++ },
                 onAttempt = attempts::add,
             )
 
         assertEquals("ok", response.text)
         assertEquals(3, calls)
+        assertEquals(calls, reservations)
         assertEquals(listOf(500L, 1_500L), waits)
         assertEquals(listOf(1, 2, 3), attempts.map(TranslationNetworkAttempt::attemptNumber))
         assertEquals(listOf(15L, 15L, 15L), attempts.map(TranslationNetworkAttempt::durationMs))
         assertTrue(attempts.all { requireNotNull(it.finishedAtMs) > requireNotNull(it.startedAtMs) })
+    }
+
+    @Test
+    fun `gateway respects disabled retries and checks the budget before sending`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            repeat(TranslationNetworkGateway.MaxNetworkAttempts) { server.enqueue(MockResponse(code = 503)) }
+            val adapter = ResponsesTranslationAdapter(BoundedHttpExecutor(testClient()))
+            val gateway =
+                TranslationNetworkGateway(
+                    registry = TranslationAdapterRegistry(listOf(adapter)),
+                    waitBeforeRetry = { error("Unexpected retry") },
+                )
+            val req = request(server.url("/").toString())
+            val failure =
+                runCatching {
+                    gateway.translate(TranslationProtocol.Responses, req, retryNetwork = false)
+                }.exceptionOrNull()
+            assertTrue(failure is TranslationProtocolException && failure.retryable)
+            assertEquals(1, server.requestCount)
+
+            val refused =
+                runCatching {
+                    gateway.translate(
+                        TranslationProtocol.Responses,
+                        req,
+                        reserveAttempt = { throw TranslationBudgetExceededException("No requests remaining") },
+                    )
+                }.exceptionOrNull()
+            assertTrue(refused is TranslationBudgetExceededException)
+            assertEquals(1, server.requestCount)
+        }
     }
 
     @Test

@@ -332,6 +332,8 @@ enum class GenerationErrorCategory {
     Media,
     InvalidResponse,
     Storage,
+    TranslationRefused,
+    TranslationBudget,
 }
 
 enum class GenerationNetworkWaitReason {

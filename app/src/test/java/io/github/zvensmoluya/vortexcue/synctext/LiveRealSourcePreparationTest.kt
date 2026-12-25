@@ -30,10 +30,11 @@ class LiveRealSourcePreparationTest {
         val model = requireNotNull(config.translationModel) {
             "VORTEX_LIVE_TRANSLATION_MODEL is required"
         }
-        val source =
+        val rawSource =
             CanonicalTextNormalizer.normalizeGenerated(
                 SubtitleParser.parse(sourceFile.name, sourceFile.readBytes()),
             ).toSubtitleCues()
+        val source = AsrRepetitionGuard.compact(rawSource)
         val signals = SourcePreparationSignalDetector.detect(source)
         val policy = SourcePreparationPolicyRegistry.forTesting(::loadLiveSourcePreparationPrompt).resolve()
         val report =
@@ -57,6 +58,7 @@ class LiveRealSourcePreparationTest {
             val response =
                 gateway.translate(
                     protocol = config.translationProtocol,
+                    retryNetwork = false,
                     request =
                         TranslationProviderRequest(
                             endpoint = endpoint,
@@ -90,7 +92,7 @@ class LiveRealSourcePreparationTest {
                 deterministicPatches = signals.policyPatches,
                 modelPatches = modelOutput.patches,
                 published = published,
-                context = SourceContextPromptRenderer.render(modelOutput.sourceContext),
+                compactedCount = rawSource.indices.count { rawSource[it] != source[it] },
                 usage = response.usage,
                 reasoningLevel = config.sourcePreparationReasoningLevel,
                 model = model,
@@ -131,7 +133,7 @@ class LiveRealSourcePreparationTest {
         deterministicPatches: List<io.github.zvensmoluya.vortexcue.text.SourceTextPatch>,
         modelPatches: List<io.github.zvensmoluya.vortexcue.text.SourceTextPatch>,
         published: List<SubtitleCue>,
-        context: String,
+        compactedCount: Int,
         usage: UsageRecord,
         reasoningLevel: TranslationReasoningLevel,
         model: String,
@@ -150,6 +152,7 @@ class LiveRealSourcePreparationTest {
                 appendLine("- Model: $model")
                 appendLine("- Reasoning: ${reasoningLevel.name}")
                 appendLine("- Input cues: ${source.size}")
+                appendLine("- Cues with compacted repetitions: $compactedCount")
                 appendLine("- Duration: ${timestamp(source.maxOf(SubtitleCue::endMs))}")
                 appendLine("- Deterministic flags: ${flags.size}")
                 appendLine("- Deterministic patches: ${deterministicPatches.size}")
@@ -190,12 +193,6 @@ class LiveRealSourcePreparationTest {
                         appendLine("- Cue ${ordinalById.getValue(flag.cueId)} `${flag.patternId}`: ${cue.text}")
                     }
                 }
-                appendLine()
-                appendLine("## SourceContext")
-                appendLine()
-                appendLine("```text")
-                appendLine(context)
-                appendLine("```")
             },
         )
     }

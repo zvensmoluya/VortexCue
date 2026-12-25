@@ -63,6 +63,7 @@ data class TranslationProviderResponse(
     val responseBytes: Long,
     val requestId: String?,
     val endpoint: String,
+    val refused: Boolean = false,
 )
 
 data class TranslationNetworkAttempt(
@@ -167,6 +168,8 @@ class TranslationNetworkGateway(
     suspend fun translate(
         protocol: TranslationProtocol,
         request: TranslationProviderRequest,
+        retryNetwork: Boolean = true,
+        reserveAttempt: () -> Unit = {},
         onAttempt: suspend (TranslationNetworkAttempt) -> Unit = {},
         onStreamEvent: suspend (TranslationStreamEvent) -> Unit = {},
     ): TranslationProviderResponse {
@@ -181,6 +184,7 @@ class TranslationNetworkGateway(
                 attemptEpoch = permit.cooldownEpoch
                 val response = try {
                     request.checkNetwork()
+                    reserveAttempt()
                     if (streamResponses) {
                         notifyStreamEvent(onStreamEvent, TranslationStreamEvent.AttemptStarted(index + 1))
                         awaitStreamingResponse(adapter, request, onStreamEvent)
@@ -227,7 +231,7 @@ class TranslationNetworkGateway(
                         durationMs = (elapsedRealtimeMs() - startedElapsedMs).coerceAtLeast(0L),
                     ),
                 )
-                if (!error.retryable || index == MaxNetworkAttempts - 1) throw error
+                if (!retryNetwork || !error.retryable || index == MaxNetworkAttempts - 1) throw error
                 val retryDelay = error.retryAfterMs ?: RetryDelaysMs[index]
                 if (
                     error.category == GenerationErrorCategory.RateLimited ||
@@ -584,6 +588,7 @@ data class StreamingTextEvent(
     val reasoningText: String = "",
     val usage: UsageRecord = UsageRecord(),
     val providerRequestId: String? = null,
+    val refused: Boolean = false,
 ) {
     val activities: List<TranslationStreamActivity>
         get() =
@@ -641,6 +646,7 @@ abstract class JsonTranslationProtocolAdapter(
             responseBytes = exchange.body.size.toLong(),
             requestId = exchange.requestId ?: extractResponseId(root),
             endpoint = exchange.endpoint,
+            refused = isRefusal(root),
         )
     }
 
@@ -703,12 +709,15 @@ abstract class JsonTranslationProtocolAdapter(
 
         val text: String
         val usage: UsageRecord
+        val refused: Boolean
         if (reader.sawSseField) {
+            refused = events.any { it.refused }
             val streamedText = events.joinToString(separator = "") { it.text }
             text = (events.mapNotNull(StreamingTextEvent::completedText).lastOrNull() ?: streamedText).trim()
             usage = events.map(StreamingTextEvent::usage).sumRealUsage()
         } else {
             val root = parseRoot(exchange)
+            refused = isRefusal(root)
             text = extractText(root).trim()
             usage = extractUsage(root)
         }
@@ -721,6 +730,7 @@ abstract class JsonTranslationProtocolAdapter(
             responseBytes = exchange.body.size.toLong(),
             requestId = exchange.requestId ?: events.mapNotNull(StreamingTextEvent::providerRequestId).lastOrNull(),
             endpoint = exchange.endpoint,
+            refused = refused,
         )
     }
 
@@ -744,6 +754,8 @@ abstract class JsonTranslationProtocolAdapter(
     protected open fun streamingRequestBody(request: TranslationProviderRequest): JsonObject = requestBody(request)
 
     protected abstract fun extractText(root: JsonObject): String
+
+    protected open fun isRefusal(root: JsonObject): Boolean = false
 
     protected abstract fun extractUsage(root: JsonObject): UsageRecord
 
@@ -872,6 +884,11 @@ class ResponsesTranslationAdapter(
             .joinToString("\n")
     }
 
+    override fun isRefusal(root: JsonObject): Boolean =
+        root.array("output").any { item ->
+            (item as? JsonObject)?.array("content").orEmpty().any { (it as? JsonObject)?.string("type") == "refusal" }
+        }
+
     override fun extractUsage(root: JsonObject): UsageRecord =
         root.objectValue("usage").toUsage("input_tokens", "output_tokens", "total_tokens")
 
@@ -896,6 +913,8 @@ class ResponsesTranslationAdapter(
         return StreamingTextEvent(
             text = text,
             completedText = completedText,
+            refused = type?.startsWith("response.refusal.") == true ||
+                (type == "response.completed" && isRefusal(root.objectValue("response"))),
             reasoningText = reasoning,
             usage = usageRoot?.toUsage("input_tokens", "output_tokens", "total_tokens") ?: UsageRecord(),
             providerRequestId = root.string("id") ?: root.objectValue("response").string("id"),
@@ -1041,6 +1060,9 @@ class ChatCompletionsTranslationAdapter(
         }
     }
 
+    override fun isRefusal(root: JsonObject): Boolean =
+        !(root.array("choices").firstOrNull() as? JsonObject)?.objectValue("message")?.string("refusal").isNullOrBlank()
+
     override fun extractUsage(root: JsonObject): UsageRecord =
         root.objectValue("usage").toUsage("prompt_tokens", "completion_tokens", "total_tokens")
 
@@ -1057,6 +1079,7 @@ class ChatCompletionsTranslationAdapter(
         val reasoning = delta?.string("reasoning_content") ?: delta?.string("reasoning").orEmpty()
         return StreamingTextEvent(
             text = text,
+            refused = !delta?.string("refusal").isNullOrBlank(),
             reasoningText = reasoning,
             usage = root.objectValue("usage").toUsage("prompt_tokens", "completion_tokens", "total_tokens"),
             providerRequestId = root.string("id"),

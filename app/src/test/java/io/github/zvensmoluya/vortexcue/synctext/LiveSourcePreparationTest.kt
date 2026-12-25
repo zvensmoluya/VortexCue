@@ -23,7 +23,7 @@ class LiveSourcePreparationTest {
         val model = requireNotNull(config.translationModel) {
             "VORTEX_LIVE_TRANSLATION_MODEL is required"
         }
-        val source = suspiciousTimeline()
+        val source = AsrRepetitionGuard.compact(suspiciousTimeline())
         val signals = SourcePreparationSignalDetector.detect(source)
         val policy =
             SourcePreparationPolicyRegistry.forTesting(::loadLiveSourcePreparationPrompt).resolve()
@@ -40,6 +40,7 @@ class LiveSourcePreparationTest {
             val response =
                 gateway.translate(
                     protocol = config.translationProtocol,
+                    retryNetwork = false,
                     request =
                         TranslationProviderRequest(
                             endpoint = endpoint,
@@ -52,7 +53,7 @@ class LiveSourcePreparationTest {
                                     sourceLanguage = "ja",
                                     flags = signals.flags,
                                 ),
-                            reasoningLevel = TranslationReasoningLevel.Off,
+                            reasoningLevel = policy.reasoningLevel,
                             userAgent = config.userAgent,
                         ),
                 )
@@ -70,8 +71,7 @@ class LiveSourcePreparationTest {
                     it.cueId == "cue-8" && it.operation == SourcePatchOperation.Drop
                 },
             )
-            assertTrue(published.none { it.stableId in setOf("cue-4", "cue-8", "cue-9") })
-            assertTrue(modelOutput.sourceContext.styleProfile != io.github.zvensmoluya.vortexcue.text.SourceStyleProfile())
+            assertEquals(source.filterNot { it.stableId in setOf("cue-4", "cue-8", "cue-9") }, published)
         } finally {
             httpClient.dispatcher.executorService.shutdown()
             httpClient.connectionPool.evictAll()

@@ -152,39 +152,44 @@ object SourcePreparationSignalDetector {
     private val TrailingPunctuation = Regex("[。．.!！?？…]+$")
 }
 
+private const val CorrectionOnlyPolicyVersion = 4
+
+// Request ordinals are ephemeral. Only stable IDs reach the checkpoint.
+private fun indexPreparationCues(cues: List<SubtitleCue>, correctionOnly: Boolean): Map<String, SubtitleCue> {
+    val stable = cues.associateBy { requireNotNull(it.stableId?.takeIf(String::isNotBlank)) }
+    require(cues.isNotEmpty() && stable.size == cues.size) { "Source preparation requires unique cue ids" }
+    if (!correctionOnly) return stable
+    return cues.indices.associate { index -> (index + 1).toString() to cues[index] }
+}
+
 object SourcePreparationPromptRenderer {
     fun render(
         cues: List<SubtitleCue>,
         sourceLanguage: String?,
         flags: List<SourcePreparationFlag>,
+        policyVersion: Int = SourcePreparationPolicyRegistry.PolicyVersion,
     ): String {
-        require(cues.isNotEmpty())
-        val knownIds = cues.mapTo(mutableSetOf()) { requireNotNull(it.stableId) }
-        require(flags.all { it.cueId in knownIds })
-        val flagsByCue = flags.groupBy(SourcePreparationFlag::cueId)
+        val correctionOnly = policyVersion >= CorrectionOnlyPolicyVersion
+        val indexed = indexPreparationCues(cues, correctionOnly)
+        val flagsByCue = flags.groupBy(SourcePreparationFlag::cueId).toMutableMap()
         return buildString {
             appendLine("SOURCE_LANGUAGE: ${sourceLanguage ?: "auto"}")
-            appendLine("MEDIA_DURATION_MS: ${cues.maxOf(SubtitleCue::endMs)}")
+            if (!correctionOnly) appendLine("MEDIA_DURATION_MS: ${cues.maxOf(SubtitleCue::endMs)}")
             appendLine("CUE_COUNT: ${cues.size}")
             appendLine("TIMELINE")
-            cues.forEach { cue ->
-                val cueId = requireNotNull(cue.stableId)
-                append('[')
-                append(cueId)
-                append("] ")
-                append(cue.startMs)
-                append(" --> ")
-                append(cue.endMs)
-                flagsByCue[cueId].orEmpty().forEach { flag ->
+            indexed.forEach { (requestId, cue) ->
+                append("[$requestId]")
+                if (!correctionOnly) append(" ${cue.startMs} --> ${cue.endMs}")
+                flagsByCue.remove(requireNotNull(cue.stableId)).orEmpty().forEach { flag ->
                     append(" <")
                     append(flag.kind.wireName)
-                    append(':')
-                    append(flag.patternId)
+                    if (!correctionOnly) append(":${flag.patternId}")
                     append('>')
                 }
                 append(' ')
                 appendLine(cue.text.singleLine())
             }
+            require(flagsByCue.isEmpty()) { "Source preparation flag references an unknown cue id" }
         }.trimEnd()
     }
 }
@@ -192,18 +197,29 @@ object SourcePreparationPromptRenderer {
 object SourcePreparationResponseParser {
     private val json = Json { ignoreUnknownKeys = true; isLenient = false }
 
-    fun parse(response: String, sourceCues: List<SubtitleCue>, policyDropIds: Set<String>): ModelSourcePreparation {
-        val sourceById = sourceCues.associateBy { requireNotNull(it.stableId) }
+    fun parse(
+        response: String,
+        sourceCues: List<SubtitleCue>,
+        policyDropIds: Set<String>,
+        policyVersion: Int = SourcePreparationPolicyRegistry.PolicyVersion,
+    ): ModelSourcePreparation {
+        val correctionOnly = policyVersion >= CorrectionOnlyPolicyVersion
+        val sourceById = indexPreparationCues(sourceCues, correctionOnly)
         val root =
             try {
-                json.parseToJsonElement(response.singleJsonObject()).jsonObject
+                json.parseToJsonElement(if (correctionOnly) response else response.singleJsonObject()).jsonObject
             } catch (error: Exception) {
                 throw SourcePreparationOutputException("Source preparation output is not valid JSON", error)
             }
-        root.requireOnlyKeys(setOf("patches", "source_context"), "root")
-        val patches = parsePatches(root["patches"], sourceById, policyDropIds)
-        val context = parseContext(root["source_context"], sourceById.keys)
+        if (correctionOnly) {
+            root.requireOnlyKeys(setOf("patches"), "root")
+            if ("patches" !in root) throw SourcePreparationOutputException("patches is required")
+        } else {
+            root.requireOnlyKeys(setOf("patches", "source_context"), "root")
+        }
+        val patches = parsePatches(root["patches"], sourceById, policyDropIds, correctionOnly)
         validatePatchVolume(patches.size, sourceCues.size)
+        val context = if (correctionOnly) SourceContext.Empty else parseContext(root["source_context"], sourceById.keys)
         return ModelSourcePreparation(patches, context)
     }
 
@@ -211,26 +227,40 @@ object SourcePreparationResponseParser {
         element: JsonElement?,
         sourceById: Map<String, SubtitleCue>,
         policyDropIds: Set<String>,
+        correctionOnly: Boolean,
     ): List<SourceTextPatch> {
         val array = element.asArrayOrEmpty("patches")
         val seen = mutableSetOf<String>()
-        return array.map { item ->
+        return array.mapNotNull { item ->
             val value = item.asObject("patch")
             value.requireOnlyKeys(setOf("cue_id", "operation", "replacement_text"), "patch")
-            val cueId = value.requiredString("cue_id", MaxCueIdLength)
-            if (cueId !in sourceById) throw SourcePreparationOutputException("Patch references an unknown cue id")
+            val requestId =
+                if (correctionOnly) {
+                    (value["cue_id"] as? JsonPrimitive)?.takeUnless { it.isString }?.content
+                        ?: throw SourcePreparationOutputException("cue_id must be a positive integer")
+                } else {
+                    value.requiredString("cue_id", MaxCueIdLength)
+                }
+            val source = sourceById[requestId] ?: throw SourcePreparationOutputException("Patch references an unknown cue id")
+            val cueId = requireNotNull(source.stableId)
             if (cueId in policyDropIds) throw SourcePreparationOutputException("Model patched a policy-dropped cue")
             if (!seen.add(cueId)) throw SourcePreparationOutputException("Patch cue id is duplicated")
             when (value.requiredString("operation", 16).uppercase()) {
                 "DROP" -> {
-                    if (value.optionalString("replacement_text", MaxReplacementLength) != null) {
+                    if ((correctionOnly && "replacement_text" in value) ||
+                        value.optionalString("replacement_text", MaxReplacementLength) != null
+                    ) {
                         throw SourcePreparationOutputException("DROP must not include replacement_text")
                     }
                     SourceTextPatch(cueId, SourcePatchOperation.Drop)
                 }
                 "REPLACE" -> {
+                    if (correctionOnly && (value["replacement_text"] as? JsonPrimitive)?.isString != true) {
+                        throw SourcePreparationOutputException("replacement_text must be a string")
+                    }
                     val replacement = value.requiredString("replacement_text", MaxReplacementLength).trim()
-                    if (replacement == sourceById.getValue(cueId).text.trim()) {
+                    if (replacement == source.text.trim() || (correctionOnly && replacement == source.text.singleLine())) {
+                        if (correctionOnly) return@mapNotNull null
                         throw SourcePreparationOutputException("REPLACE must change the source text")
                     }
                     SourceTextPatch(cueId, SourcePatchOperation.Replace, replacement)

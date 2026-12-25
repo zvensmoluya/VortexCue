@@ -65,12 +65,12 @@ V1 不包含：
 
 ## 3. 持久化、Revision 与私有资产
 
-Room v15 使用关系表表达 credential metadata、scheme、task、不可变 task snapshot、attempt、ASR window、source preparation checkpoint、translation batch、request attempt、generated slot / result、runner lease、queue control、diagnostic event、Artifact metadata、Timeline revision 和 revision-artifact manifest。任务表额外保存可变的计费网络许可和当前网络等待原因，不通过改写 immutable snapshot 表达运行期授权。不得重新引入聚合 JSON 快照或把完整 cue 正文存入 Room。
+Room v17 使用关系表表达 credential metadata、scheme、task、不可变 task snapshot、attempt、ASR window、source preparation checkpoint、translation batch、request attempt、generated slot / result、runner lease、queue control、diagnostic event、Artifact metadata、Timeline revision 和 revision-artifact manifest。任务表额外保存可变的计费网络许可和当前网络等待原因，不通过改写 immutable snapshot 表达运行期授权。不得重新引入聚合 JSON 快照或把完整 cue 正文存入 Room。
 
 正文统一保存到 `noBackupFilesDir/text_artifacts/<kind>/<prefix>/<artifactId>.bin`。Artifact ID 是完整确定性 envelope 的 SHA-256；envelope 包含 magic、schema / codec / canonicalizer version、kind 和长度前缀 payload。decoder 必须拒绝未知版本、损坏、截断和 metadata/hash 不一致。SRT / VTT / ASS / LRC 仅是导入边界格式，不再作为内部 checkpoint 或 result 协议。
 
 - ASR window 发布 `AsrWorkUnitOutput`，Source Preparation 发布 `SourcePreparation`，translation batch 发布 `TranslationWorkUnitOutput`；Artifact 文件发布成功后，Room transaction 才能登记引用和完成状态；
-- Partial source revision 通过 immutable manifest 引用连续完成前缀，不重复写累计 VTT；完整 ASR 的稀疏 patch 与冻结 `SourceContext` 写入 preparation checkpoint，应用 patch 后的 Final source 由 `TimelineAssembler` 发布单个 `FinalTimeline`；
+- Partial source revision 记录连续完成前缀的时间轴快照。原始 ASR 窗口继续用作 checkpoint。完整 ASR 的稀疏修改写入 `SourcePreparation`，v4 保留旧字段并将 `SourceContext` 留空。应用修改后的正式原文由单个 `FinalTimeline` 发布。
 - target 保存 `TranslationDelta`，并固定 source revision ID/hash；source 与 target 使用相同 cue ID 和时间范围，不得跨 source revision、attempt 或 policy 混合；
 - `GeneratedTextResult` 保存 source / target revision，slot current result、generated track、结果和任务状态在 publication transaction 中原子切换；
 - 播放只通过 `TimelineRevisionReader` 顺序解码 publication 并在内存中按位置解析。
@@ -81,33 +81,49 @@ Artifact GC 以 Room 可达图为准：当前 Track / slot publication、target 
 
 API key 由 Android Keystore 中的 AES-GCM 主密钥加密，密文位于 `noBackupFilesDir`。备份规则排除 Room、WorkManager 数据库、生成文字、字幕缓存、任务工件和凭据，只允许少量显示偏好备份。
 
-预发布阶段只支持当前 Room schema，不维护迁移链；不兼容 schema 可以重置应用拥有的关系与工件，但不得修改用户原始媒体。
+策略 v4 沿用 Room v17 与既有 Artifact 编码。已发布的原文、译文及旧 checkpoint 保持可读，升级不触发重新生成。数据库迁移范围见[产品指南](GUIDE.md)。
 
 ## 4. 语言与翻译 policy
 
 语言统一使用规范化 BCP-47。ASR 源语言是冻结到任务 snapshot 的单次运行属性，默认自动检测，并允许明确选择日语、英语或简体中文；目标语言允许搜索语义下的常用选择和自定义 tag。`zh` 显式归一为 `zh-CN`，`zh-Hant` 等 tag 不套用简中风格。明确选择简体中文的 ASR 结果在 Source Preparation 前执行本地确定性繁转简，自动检测不隐式选择中文脚本。
 
-内置 policy 固定为：
+### 4.1 策略与快照
 
-| 资产 | Policy 版本 | 来源 revision | SHA-256 |
+新任务使用原文准备和翻译策略 v4。翻译 revision 为 `vortexcue-translation-v4`，请求 schema 为 2。策略版本和提示词资产版本分别管理。
+
+| 用途 | 资产 | 策略版本 | SHA-256 |
 | --- | --- | --- | --- |
-| `source-preparation.system.v2` | 3 | `vortexcue-source-preparation-v3` | `ed3801e4a778918037d3e4db5e05570fcf8b27e7f2d2ec50a4830eb0e538d1e6` |
-| `system.v2` | 3 | `vortexcue-translation-v3` | `0caef8f6f9f2a28e951196c67b8852c4307c9232596786549e7ea702e5352029` |
-| `style.zh-CN.v3` | 3 | `vortexcue-translation-v3` | `599dddf9486a6fb5a1822dc2135dd090337838c2e4674aab2df36c26c62e910a` |
+| 原文纠错 | `source-preparation.system.v3` | 4 | `43c165f64f413a669ee908b8a2b6a9aa3c15902bf4feae4b057f92862a12c3ec` |
+| 翻译 | `system.v3` | 4 | `2f66de8e3eb70dc09a0f442343d7f2b43100a8efda01fe9536e2a45b1c983a6c` |
+| 简中风格 | `style.zh-CN.v3` | 3、4 | `599dddf9486a6fb5a1822dc2135dd090337838c2e4674aab2df36c26c62e910a` |
+| 旧版原文准备 | `source-preparation.system.v2` | 2、3 | `ed3801e4a778918037d3e4db5e05570fcf8b27e7f2d2ec50a4830eb0e538d1e6` |
+| 旧版原文准备 | `source-preparation.system.v1` | 1 | `dcf4ee6bd866c35ea5c261fd33ba7b9f1ac353b8d64bea190ebb97ad0ce702e0` |
+| 旧版翻译 | `system.v2` | 3 | `0caef8f6f9f2a28e951196c67b8852c4307c9232596786549e7ea702e5352029` |
 
-翻译 policy v3 的所有语言继续使用 `system.v2`；只有规范化后的 `zh-CN` 叠加 `style.zh-CN.v3`。简中风格将源侧非词汇语气标记、网络速记和其他表达性符号自然化为中文措辞或标点，避免与已有情绪措辞重复，不新增括号式舞台说明、情绪标签或译者注；括号仅在属于原文内容时保留。无专用风格的语言自动使用通用 policy。ASR 来源 attempt 另行冻结 preparation policy version 与 prompt hash；打包资产不匹配时任务进入需处理状态。
+只有规范化后的 `zh-CN` 叠加简中风格。非词汇语气标记、网络速记等用自然中文或标点表达，保留原文中的真实括号，不新增舞台说明、情绪标签或译者注。
 
-Source Preparation 对完整 ASR 只允许稀疏 `DROP` / `REPLACE`，不增加、拆分、合并或改变时间；专属扫描固定使用独立于翻译配置的 `Low` 思考档位，不提供用户开关。只有提供商以明确的 400/422 响应拒绝 reasoning/thinking 控制参数时，才允许一次省略该参数的兼容重发；超时、空输出和普通模型错误不得触发第二次请求。没有配置文本模型或扫描失败时以确定性事件标签清理降级发布。扫描附带的目标语言无关 `SourceContext` 只保存紧凑风格、实体表面形式、别名与称呼功能，不维护跨任务翻译记忆。
+### 4.2 原文准备
 
-翻译批次只消费 final Published Source 与同一份只读 `SourceContext`：
+已有可用原文的翻译任务跳过这一步。新生成的完整 ASR 时间轴按以下顺序处理。
 
-- 初始批次最多 120 cue，估算输入上限约 12k token；
-- 每批带原文前 80 条、后 40 条只读上下文；
-- 批次之间不依赖前一批译文；
-- 最多并发 4；容量错误二分，直到单 cue；
-- 网络失败最多 3 次；格式恢复最多 1 次；少量非法 ID repair 最多 1 次。
+1. 对完成语言正规化的时间轴计算输入 hash，保留未压缩的窗口 Artifact。仅在 v4 的原文准备副本上压缩单条字幕内的异常循环。重复单元为 1–12 个 Unicode 码点，精确连续重复至少 6 次，完整重复部分至少占 24 个码点且覆盖该条 60% 以上。若重复部分已达 256 个码点，则不要求覆盖比例。保留前 4 次并加省略号，保留循环前后正文。仅在行末剩余内容恰为半截重复单元时一并省略。短重复、不同字幕间的重复、没有回环的长对白均保留。
+2. 本地移除明确标记的声音事件。Whisper 可疑短语仅加标记，模型须结合前后文和出现位置判断是否属于幻觉。
+3. 已配置翻译模型时，以独立的 `Low` 思考档位发一次完整识别稿。请求按原顺序从 1 编号，附必要标记，不发送时间戳和稳定 ID。模型只纠正证据明确的误识别，保留存疑内容，不提取术语、角色信息或 `SourceContext`。仅当 HTTP 400 或 422 明确拒绝 `reasoning` 或 `thinking` 控制参数时，允许省略该参数兼容重发一次。超时、空输出和其他错误不自动重发。
+4. 响应只接受含 `patches` 数组的 JSON 对象。以数字 `cue_id` 回指本次请求的字幕，`DROP` 删除明显幻觉，`REPLACE` 给出整条修正后的原文。忽略未改变原文的替换。拒绝未知、重复或由本地规则删除的编号。有效模型修改数不得超过 `max(12, floor(原始条数 / 4))`，本地清理不计入。该限制只在收到响应后校验。
+5. 以稳定 ID 保存修改，保留原文的时间范围，不新增、拆分或合并字幕。删除对应时段留白。未配置模型或纠错失败时以本地清理结果继续。已提交的 checkpoint 按输入 hash、策略版本和提示词 hash 复用，校验不一致时停止恢复，不重新请求。
 
-响应必须严格拒绝缺失、重复、未知、context ID、空译文、解释性正文和极端异常输出。成功结果按稳定 cue ID 合并，不按返回顺序猜测。
+### 4.3 翻译与发布
+
+v4 只读取正式原文。即使旧原文附有 `SourceContext`，新翻译也不发送它。对保留旧版准备 checkpoint 的 ASR 原文，仅在送入模型前压缩异常循环，不修改已发布原文、手动导入字幕或时间轴。各批次相互独立，不读取前一批译文，也不反向修改原文或记忆。
+
+- **先安排正文。** 每批最多 120 条，提示词、协议开销、编号、正文和邻文合计的估算输入上限为 12,000 token。预计输出以 4,096 token 为分批软目标。单条不可拆的字幕可以超过输出目标。若连提示词和一条正文都超过输入预算，则在翻译请求发出前停止。估算只用于规划，实际用量以上游记录为准。
+- **再补相邻原文。** 从近到远选取至多前 80 条、后 40 条。邻文的估算用量取本批带编号的正文用量和剩余输入预算中的较小值作为上限。空间不足时裁剪邻文，保留正文。最多并发 4 个请求，在不增加批数的前提下均衡预计输出量，不为填满并发额外拆批。
+- **只给待译行编号。** `TRANSLATE_ONLY` 中使用从 1 开始的批内数字编号。`CONTEXT_BEFORE` 与 `CONTEXT_AFTER` 只读且无编号。少量补译保留原批编号。校验通过后再映射回稳定 cue ID 和原时间范围，不按返回顺序猜测。
+- **分开处理拒译和可恢复错误。** 一旦识别到协议明确拒译或正文中的拒译答复，即停止本次翻译，不自动重试、不补译、不发布拒译内容。其余响应严格检查漏行、重复或未知编号、空译文、解释性正文、协议标记和极端异常输出。对可重试的网络错误，每次翻译操作连同首次请求最多尝试 3 次。格式恢复最多一次，少量坏行只允许一次合并补译。明确的容量错误才允许局部二分，单条不再拆分。
+- **限制额外请求。** 以当前原文和安全分批规则计算基础批数 `N`。同一 attempt 的翻译网络调用最多 `2N + 2` 次，四个并发工作线程共享额度，重试、补译和拆分都计入。恢复时扣除仍有记录的翻译请求，剩余额度不足以处理待完成批次时停止。已取消且未落库的请求无法追溯，该上限不能代替服务端的消费限制。
+- **按批提交，整片发布。** 每批完整校验后提交 Artifact 与 checkpoint。全部批次通过校验且与固定原文对齐后才发布正式译文。失败时不替换原有文字轨。
+
+恢复时按 attempt 快照核对策略、请求 schema 和提示词 hash，复用已提交批次和持久化范围。v3 翻译继续使用 schema 1、稳定 ID 和旧版 `SourceContext`，只在缺失字面量 `cue-` 前缀且可唯一命中时做本地补全。旧分批计划若出现异常的请求放大，停止自动续发。不能静默切换策略、重复付费或把新旧策略结果拼在一起。
 
 ## 5. 翻译协议与网络
 
@@ -127,7 +143,7 @@ Endpoint 可以使用界面模板或自定义 HTTPS 地址。Model 只允许手�
 - 禁止跨源重定向，连接失败不交给 OkHttp 隐式重试；
 - 不记录请求 / 响应正文和认证头；错误信息必须脱敏；
 - 请求与响应使用 kotlinx.serialization 的结构化 JSON API；响应体上限 8 MiB；
-- LLM 翻译默认使用各协议的 SSE 流式响应；网络层只保留一个全局 `streamResponses` 开关以便兼容不支持流式的自定义 Endpoint。流事件必须区分 reasoning 与 output：前者只表示模型仍在处理，后者才允许按实际出现的预期 cue ID 更新 `N/M`。活动事实写入独立的 Room runtime projection，以便切屏或进程恢复后继续解释当前阶段；reasoning 与 output 的真实 delta 还会累计任务级、单调且持久化的近似 `≈ tokens` 活动量。该数值只用于暴露流仍有输出，不是完成比例或计费依据，也不替代上游最终 usage；重试不得归零。流式正文仍须累计完整后执行严格 cue ID 校验，不发布半成品结果；
+- 翻译默认使用各协议的 SSE 流式响应，通过全局 `streamResponses` 开关兼容不支持流式的自定义 Endpoint。reasoning 只表示模型仍在处理，只有正文输出中实际出现的预期请求编号（旧协议为 cue ID）才计入 `N/M`。运行状态独立保存在 Room，切屏和进程恢复后继续显示。真实 reasoning 与 output delta 累计任务级、单调且持久化的近似 `≈ tokens` 活动量，重试时不归零。该值只表示流仍有输出。计费以提供商报告为准，完成进度以已提交批次为准。流式正文仍须收齐并校验后才能提交。
 - Chat Completions / Responses / Anthropic 分别解析各自 SSE 事件；Google 使用 `streamGenerateContent`。WebSocket 不作为 V1 普通批次翻译传输协议；
 - 流式请求分别限制首次有效输出等待时间和相邻有效 delta 的空闲时间；收到有效 delta 后不得继续套用固定 120 秒总时长限制。非流式兼容路径仍使用有限的整体请求超时；
 - OpenRouter ASR 的 base64 由流式 `RequestBody` 写出，不构造完整 base64 字符串；
@@ -168,7 +184,7 @@ Debug 诊断以本地结构化事件记录调度、runner、任务、work-unit �
 - 单项暂停后 runner 继续下一项，另有持久化“暂停全部”；
 - 媒体错误只阻塞该项；认证、scheme、model / protocol 或 policy 错误阻塞同方案任务；
 - 其他方案继续运行；网络恢复后唤醒符合许可的等待任务；
-- runner 与进程重建后从 window / batch / request attempt 检查点恢复。
+- runner 与进程重建后从已提交的窗口、原文准备和翻译批次 checkpoint 恢复。不能把请求已发出或收到部分响应当成工作单元已完成。
 
 UI 只通过可替换的 `AsrEngine`、`TranslationProtocolAdapter`、`CredentialStore`、`TextArtifactStore`、`RawResponseStore` 和 `SyncTextScheduler` 间接工作，不直接调用网络、Worker 或媒体解码器。
 
@@ -195,7 +211,8 @@ V1 UI 只增加方案编辑器、生成确认页、Home / Player 共用任务抽
 
 - 窗口完整所有权、overlap 去重、原始窗口单次二分、子窗口容量失败终止、并发字节预算；
 - 队列 lease、暂停 / 恢复、全局暂停、计费网络授权、同方案阻塞与原子结果替换；
-- preparation prompt hash、稀疏 patch、事件标签与污染 flag、SourceContext、80 / 40 只读上下文、严格 ID、格式恢复、repair、通用语言与简中 policy；
+- 新旧提示词 hash、单次原文纠错与兼容重发、异常循环压缩、事件标签、可疑短语、稀疏修改和旧版 `SourceContext` 读取。
+- 正文优先的输入与输出预算、邻文裁剪、批内编号与稳定 ID 映射、拒译停止、格式恢复、少量补译、旧计划恢复保护、通用与简中策略。
 - 四种协议的 URL、认证头、请求结构、响应解析、usage、错误分类、重试、跨源重定向和脱敏；
 - Room 的不可变方案 snapshot、任务恢复、slot 替换、凭据引用约束、TTL prune；
 - canonical cue 稳定 ID、binary codec 确定性、版本拒绝、损坏与截断检测；

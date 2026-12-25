@@ -13,7 +13,7 @@ class SyncTextConnectionTesterTest {
     fun `translation probe uses formal policy renderer streaming and validator`() = runBlocking {
         val adapter =
             RecordingTranslationAdapter(
-                mutableListOf("[probe-1] 晚安。\n[probe-2] 明天见。"),
+                mutableListOf("[1] 晚安。\n[2] 明天见。"),
             )
         val tester = connectionTester(adapter)
 
@@ -35,11 +35,11 @@ class SyncTextConnectionTesterTest {
         assertEquals("secret-key", request.apiKey)
         assertEquals(TranslationReasoningLevel.Medium, request.reasoningLevel)
         assertEquals("PrivateGatewayClient/1.0", request.userAgent)
-        assertTrue(request.systemPrompt.contains("translate prepared source subtitles"))
+        assertTrue(request.systemPrompt.contains("Translate prepared subtitles"))
         assertTrue(request.systemPrompt.contains("natural Simplified Chinese subtitles"))
         assertTrue(request.userPrompt.contains("MODE: TRANSLATE"))
-        assertTrue(request.userPrompt.contains("[probe-1] Good night."))
-        assertTrue(request.userPrompt.contains("[probe-2] See you tomorrow."))
+        assertTrue(request.userPrompt.contains("[1] Good night."))
+        assertTrue(request.userPrompt.contains("[2] See you tomorrow."))
     }
 
     @Test
@@ -48,8 +48,8 @@ class SyncTextConnectionTesterTest {
             RecordingTranslationAdapter(
                 mutableListOf(
                     "",
-                    "[probe-1] 晚安。",
-                    "[probe-2] 明天见。",
+                    "[1] 晚安。",
+                    "[2] 明天见。",
                 ),
             )
         val tester = connectionTester(adapter)
@@ -69,7 +69,7 @@ class SyncTextConnectionTesterTest {
         assertEquals(2, adapter.streamingCalls)
         assertTrue(
             (failure as TranslationOutputException).issues.any {
-                it.code == TranslationValidationIssueCode.MissingId && it.cueId == "probe-2"
+                it.code == TranslationValidationIssueCode.MissingId && it.cueId == "2"
             },
         )
     }
@@ -179,6 +179,7 @@ class SyncTextConnectionTesterTest {
         val name =
             when (id) {
                 "system.v2" -> "translation_system_v2.md"
+                "system.v3" -> "translation_system_v3.md"
                 "style.zh-CN.v3" -> "translation_style_zh_cn_v3.md"
                 else -> error("Unexpected prompt $id")
             }
