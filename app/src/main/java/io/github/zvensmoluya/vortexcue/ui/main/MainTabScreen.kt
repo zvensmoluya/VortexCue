@@ -129,6 +129,7 @@ import io.github.zvensmoluya.vortexcue.ui.synctext.SyncTextAction
 import io.github.zvensmoluya.vortexcue.ui.synctext.SyncTextConfigPage
 import io.github.zvensmoluya.vortexcue.ui.synctext.SyncTextUiState
 import io.github.zvensmoluya.vortexcue.ui.synctext.generationProductStatus
+import io.github.zvensmoluya.vortexcue.synctext.GenerationErrorCategory
 import io.github.zvensmoluya.vortexcue.synctext.GenerationTaskSummary
 import io.github.zvensmoluya.vortexcue.ui.theme.AppAccent
 import io.github.zvensmoluya.vortexcue.ui.theme.AppBackground
@@ -1206,7 +1207,10 @@ private fun ItemActions(
             ) {
                 ActionButton("允许本次使用计费网络", Icons.Outlined.Refresh, onAllowMeteredSync)
             } else if (it.needsAttention || it.state == io.github.zvensmoluya.vortexcue.synctext.GenerationTaskState.Paused) {
-                ActionButton("继续同步文字", Icons.Outlined.Refresh, onRetrySync)
+                if (it.errorCategory != GenerationErrorCategory.TranslationBudget) {
+                    ActionButton("继续同步文字", Icons.Outlined.Refresh, onRetrySync)
+                }
+                ActionButton("停止生成", Icons.Outlined.Stop, onAbortSync)
             } else {
                 ActionButton("暂停同步文字", Icons.Outlined.Close, onCancelSync)
                 ActionButton("停止生成", Icons.Outlined.Stop, onAbortSync)

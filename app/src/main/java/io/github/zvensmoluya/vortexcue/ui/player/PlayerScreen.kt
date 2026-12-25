@@ -125,6 +125,7 @@ import io.github.zvensmoluya.vortexcue.subtitle.SubtitleCue
 import io.github.zvensmoluya.vortexcue.subtitle.SubtitleTimeline
 import io.github.zvensmoluya.vortexcue.synctext.TextPresentationMode
 import io.github.zvensmoluya.vortexcue.synctext.GeneratedResultCompleteness
+import io.github.zvensmoluya.vortexcue.synctext.GenerationErrorCategory
 import io.github.zvensmoluya.vortexcue.synctext.GenerationTaskState
 import io.github.zvensmoluya.vortexcue.synctext.GenerationTaskSummary
 import io.github.zvensmoluya.vortexcue.synctext.GenerationNetworkWaitReason
@@ -1381,8 +1382,9 @@ internal fun SubtitleStage(
             hasGeneratedText = hasGeneratedText,
             hasPartialText = hasPartialGeneratedText,
         )
-    val retryable = productStatus?.contains("失败") == true || productStatus?.contains("已暂停") == true
-    val taskFooterVisible = progress != null || retryable || canTranslate
+    val stopped = task?.needsAttention == true || task?.state == GenerationTaskState.NeedsAttention ||
+        task?.state == GenerationTaskState.Paused
+    val taskFooterVisible = progress != null || stopped || canTranslate
 
     BoxWithConstraints(modifier = modifier) {
         val compactText = maxHeight < 380.dp || LocalDensity.current.fontScale > 1.3f
@@ -1439,10 +1441,10 @@ internal fun SubtitleStage(
                     expanded = !hasText,
                     modifier = taskModifier,
                 )
-            retryable ->
+            stopped ->
                 SyncTextTerminalStatus(
                     status = requireNotNull(productStatus),
-                    onRetry = onRetry,
+                    onRetry = onRetry.takeUnless { task.errorCategory == GenerationErrorCategory.TranslationBudget },
                     onAbort = onAbort,
                     modifier = taskModifier,
                 )
@@ -1517,7 +1519,7 @@ private fun SyncTextTaskIndicator(
 @Composable
 private fun SyncTextTerminalStatus(
     status: String,
-    onRetry: () -> Unit,
+    onRetry: (() -> Unit)?,
     onAbort: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1527,8 +1529,10 @@ private fun SyncTextTerminalStatus(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(status, color = if (status.contains("失败")) AppError else AppSecondaryText, fontSize = 12.sp)
-        IconButton(onClick = onRetry) {
-            Icon(Icons.Outlined.Refresh, contentDescription = "继续同步文字", tint = AppSecondaryText)
+        if (onRetry != null) {
+            IconButton(onClick = onRetry) {
+                Icon(Icons.Outlined.Refresh, contentDescription = "继续同步文字", tint = AppSecondaryText)
+            }
         }
         IconButton(onClick = onAbort) {
             Icon(Icons.Outlined.Stop, contentDescription = "停止生成", tint = AppError)

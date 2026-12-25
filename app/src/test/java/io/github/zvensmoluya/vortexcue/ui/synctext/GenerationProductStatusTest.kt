@@ -1,5 +1,6 @@
 package io.github.zvensmoluya.vortexcue.ui.synctext
 
+import io.github.zvensmoluya.vortexcue.synctext.GenerationErrorCategory
 import io.github.zvensmoluya.vortexcue.synctext.GenerationStage
 import io.github.zvensmoluya.vortexcue.synctext.GenerationTaskState
 import io.github.zvensmoluya.vortexcue.synctext.GenerationTaskSummary
@@ -14,6 +15,14 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class GenerationProductStatusTest {
+    @Test
+    fun translationFailuresShowSafeReasonsOnly() {
+        val failed = task(GenerationTaskState.NeedsAttention).copy(errorMessage = "private provider message")
+        assertEquals("翻译失败 · 已达请求上限", generationProductStatus(failed.copy(errorCategory = GenerationErrorCategory.TranslationBudget)))
+        assertEquals("翻译失败 · 模型拒译", generationProductStatus(failed.copy(errorCategory = GenerationErrorCategory.TranslationRefused)))
+        assertEquals("失败", generationProductStatus(failed.copy(errorCategory = GenerationErrorCategory.InvalidResponse)))
+    }
+
     @Test
     fun mapsTechnicalTaskStatesToThreeProductStates() {
         assertEquals("准备中", generationProductStatus(task(GenerationTaskState.Waiting)))

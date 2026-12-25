@@ -1,5 +1,6 @@
 package io.github.zvensmoluya.vortexcue.ui.synctext
 
+import io.github.zvensmoluya.vortexcue.synctext.GenerationErrorCategory
 import io.github.zvensmoluya.vortexcue.synctext.GenerationNetworkWaitReason
 import io.github.zvensmoluya.vortexcue.synctext.GenerationRuntimePhase
 import io.github.zvensmoluya.vortexcue.synctext.GenerationStage
@@ -185,7 +186,11 @@ internal fun generationProductStatus(
 ): String? =
     when {
         task?.needsAttention == true || task?.state == GenerationTaskState.NeedsAttention ->
-            if (hasPartialText) "部分可用 · 失败" else "失败"
+            when (task.errorCategory) {
+                GenerationErrorCategory.TranslationBudget -> "翻译失败 · 已达请求上限"
+                GenerationErrorCategory.TranslationRefused -> "翻译失败 · 模型拒译"
+                else -> if (hasPartialText) "部分可用 · 失败" else "失败"
+            }
         task?.state == GenerationTaskState.Paused -> if (hasPartialText) "部分可用 · 已暂停" else "已暂停"
         task?.networkWaitReason == GenerationNetworkWaitReason.MeteredPermissionRequired -> "等待计费网络许可"
         task?.networkWaitReason == GenerationNetworkWaitReason.Unavailable -> "等待网络"
