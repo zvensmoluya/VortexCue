@@ -192,6 +192,26 @@ class TranslationPolicyEngineTest {
     }
 
     @Test
+    fun `rendered requests accept 32k estimated input and stop before sending one token more`() = runBlocking {
+        val policy = TranslationPolicyRegistry.forTesting(::promptBytes).resolve("fr")
+        val plan = singlePlan(1)
+        val prompt = TranslationPromptRenderer.render(plan.requestRows(policy), "ja", "fr", TranslationPromptMode.Translate)
+        val atLimit = policy.copy(systemPrompt = "語".repeat(32_000 - TranslationBatchPlanner.estimatePromptTokens(prompt)))
+        var calls = 0
+        val executor = TranslationBatchExecutor { _, _ ->
+            calls++
+            response("[1] Bonjour")
+        }
+
+        assertEquals("Bonjour", executor.execute(plan, atLimit, "ja", "fr").targetCues.single().text)
+        val error = runCatching {
+            executor.execute(plan, atLimit.copy(systemPrompt = atLimit.systemPrompt + "語"), "ja", "fr")
+        }.exceptionOrNull()
+        assertTrue(error is TranslationBudgetExceededException)
+        assertEquals(1, calls)
+    }
+
+    @Test
     fun `short numbers remain local to each batch and repair keeps the original number`() = runBlocking {
         val plan = singlePlan(10)
         val policy = TranslationPolicyRegistry.forTesting(::promptBytes).resolve("zh-CN")

@@ -217,7 +217,7 @@ class TranslationBatchPlanner(
         TranslationBudgetExceededException("Translation range $first..$last exceeds the input or cue budget")
 
     companion object {
-        const val DefaultInputLimit = 12_000
+        const val DefaultInputLimit = 32_000
         private const val ProtocolTokens = 128
         private const val NumberedRowTokens = 5
 

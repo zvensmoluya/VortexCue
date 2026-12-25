@@ -21,7 +21,8 @@ class TranslationBatchPlannerTest {
             assertEquals(source, batches.flatMap { it.translateOnly })
             assertEquals(6, batches.size)
             assertTrue(batches.all { it.translateOnly.size in 35..37 })
-            assertTrue(batches.all { it.estimatedInputTokens <= 12_000 && it.estimatedOutputTokens <= 4_096 })
+            assertEquals(TranslationBatchPlanner(maxEstimatedInputTokens = 12_000).plan(source, prompt), batches)
+            assertTrue(batches.all { it.estimatedOutputTokens <= 4_096 })
             assertTrue(batches.sumOf { it.estimatedInputTokens } < 50_000)
         }
     }
@@ -46,13 +47,13 @@ class TranslationBatchPlannerTest {
 
     @Test
     fun `a long outlier is transmitted once without shrinking neighbouring batches`() {
-        val source = List(601) { cue(it, if (it == 300) 8_000 else 20) }
+        val source = List(601) { cue(it, if (it == 300) 16_000 else 20) }
         val batches = TranslationBatchPlanner().plan(source, "a".repeat(3_446))
         assertEquals(7, batches.size)
         assertEquals(source, batches.flatMap { it.translateOnly })
         assertEquals(1, batches.count { it.translateOnly.size == 1 })
         assertTrue(batches.none { source[300] in it.contextBefore || source[300] in it.contextAfter })
-        assertTrue(batches.all { it.estimatedInputTokens <= 12_000 })
+        assertTrue(batches.single { it.translateOnly.size == 1 }.estimatedInputTokens in 16_000..32_000)
     }
 
     @Test
@@ -98,16 +99,16 @@ class TranslationBatchPlannerTest {
     @Test
     fun `input budget rejects oversized cues and prompt overhead before any plan is returned`() {
         val planner = TranslationBatchPlanner()
-        val oversized = List(121) { cue(it, if (it == 120) 12_000 else 10) }
+        val oversized = List(121) { cue(it, if (it == 120) 32_000 else 10) }
         assertThrows(TranslationBudgetExceededException::class.java) { planner.plan(oversized) }
         assertThrows(TranslationBudgetExceededException::class.java) {
-            planner.plan(oversized.take(1), "語".repeat(12_000))
+            planner.plan(oversized.take(1), "語".repeat(32_000))
         }
         assertThrows(TranslationBudgetExceededException::class.java) {
             planner.forRange(oversized, 119, 120, 1, "")
         }
         assertThrows(TranslationBudgetExceededException::class.java) {
-            planner.forRange(oversized.take(120), 0, 119, 1, "語".repeat(11_000))
+            planner.forRange(oversized.take(120), 0, 119, 1, "語".repeat(31_000))
         }
     }
 
