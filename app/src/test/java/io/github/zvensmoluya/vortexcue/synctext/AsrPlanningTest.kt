@@ -27,9 +27,20 @@ class AsrPlanningTest {
     }
 
     @Test
-    fun `qwen uses 175 second windows with 3 second overlap`() {
-        assertEquals(175_000L, AsrProfile.OpenRouterQwen3Asr17BV1.windowDurationMs)
-        assertEquals(3_000L, AsrProfile.OpenRouterQwen3Asr17BV1.windowOverlapMs)
+    fun `experimental OpenRouter profiles use 175 second windows with 3 second overlap`() {
+        val profiles =
+            listOf(
+                AsrProfile.OpenRouterQwen3Asr17BV1,
+                AsrProfile.OpenRouterMaiTranscribe25V1,
+                AsrProfile.OpenRouterVoxtralMini31V1,
+                AsrProfile.OpenRouterVoxtralSmall31V1,
+                AsrProfile.OpenRouterScribeV3V1,
+            )
+        for (profile in profiles) {
+            assertTrue(profile.experimental)
+            assertEquals(profile.name, 175_000L, profile.windowDurationMs)
+            assertEquals(profile.name, 3_000L, profile.windowOverlapMs)
+        }
         assertEquals(300_000L, AsrProfile.OpenRouterWhisperV1.windowDurationMs)
         assertEquals(300_000L, AsrProfile.OpenAiWhisperV1.windowDurationMs)
     }

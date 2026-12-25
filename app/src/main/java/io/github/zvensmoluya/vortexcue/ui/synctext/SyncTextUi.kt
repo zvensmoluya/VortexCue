@@ -1736,19 +1736,24 @@ private fun AsrModelPicker(
     var visible by remember { mutableStateOf(false) }
     ConfigChoiceRow(label = "识别模型", value = value.displayLabel(), onClick = { visible = true })
     if (visible) {
-        ModalBottomSheet(onDismissRequest = { visible = false }, containerColor = AppSurfaceRaised) {
+        ModalBottomSheet(
+            onDismissRequest = { visible = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = AppSurfaceRaised,
+        ) {
             SheetTitle("识别模型")
-            options.forEach { profile ->
-                SheetChoiceRow(
-                    title = profile.displayLabel(),
-                    selected = profile == value,
-                    onClick = {
-                        onValueChange(profile)
-                        visible = false
-                    },
-                )
+            LazyColumn(Modifier.fillMaxWidth().navigationBarsPadding().testTag("asr-model-list")) {
+                items(options, key = { it.name }) { profile ->
+                    SheetChoiceRow(
+                        title = profile.displayLabel(),
+                        selected = profile == value,
+                        onClick = {
+                            onValueChange(profile)
+                            visible = false
+                        },
+                    )
+                }
             }
-            Spacer(Modifier.navigationBarsPadding())
         }
     }
 }
@@ -2263,6 +2268,9 @@ private fun AsrProfile.displayLabel(): String =
         AsrProfile.OpenRouterWhisperV1 -> "Whisper large-v3"
         AsrProfile.OpenRouterQwen3Asr17BV1 -> "Qwen3 ASR 1.7B"
         AsrProfile.OpenRouterMaiTranscribe25V1 -> "MAI-Transcribe 2.5（实验）"
+        AsrProfile.OpenRouterVoxtralMini31V1 -> "Voxtral Mini 3.1（实验）"
+        AsrProfile.OpenRouterVoxtralSmall31V1 -> "Voxtral Small 3.1（实验）"
+        AsrProfile.OpenRouterScribeV3V1 -> "Scribe v3（实验）"
         AsrProfile.OpenAiWhisperV1 -> "Whisper-1"
     }
 

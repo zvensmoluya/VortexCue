@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -13,6 +14,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
@@ -69,7 +71,7 @@ class SyncTextConfigPagerComposeTest {
     }
 
     @Test
-    fun selectingMaiKeepsTheOpenRouterCredentialAndCommitsTheNewProfile() {
+    fun selectingExperimentalModelsKeepsTheOpenRouterCredentialAndCommitsEachProfile() {
         val credential = CredentialMetadata("asr", "OpenRouter", CredentialPurpose.Asr, "****", 0L, 0L)
         var saved: SyncTextConfigDraft? = null
         compose.setContent {
@@ -82,13 +84,22 @@ class SyncTextConfigPagerComposeTest {
         }
 
         compose.onNodeWithTag("sync-text-config-tab-1").performClick()
-        compose.onNodeWithText("Whisper large-v3").assertIsDisplayed().performClick()
-        compose.onNodeWithText("MAI-Transcribe 2.5（实验）").assertIsDisplayed().performClick()
-        compose.waitForIdle()
-        compose.onNodeWithText("MAI-Transcribe 2.5（实验）").assertIsDisplayed()
-        compose.runOnIdle {
-            assertEquals(AsrProfile.OpenRouterMaiTranscribe25V1, saved?.asrProfile)
-            assertEquals(credential.credentialId, saved?.asrCredentialId)
+        var currentLabel = "Whisper large-v3"
+        listOf(
+            "MAI-Transcribe 2.5（实验）" to AsrProfile.OpenRouterMaiTranscribe25V1,
+            "Voxtral Mini 3.1（实验）" to AsrProfile.OpenRouterVoxtralMini31V1,
+            "Voxtral Small 3.1（实验）" to AsrProfile.OpenRouterVoxtralSmall31V1,
+            "Scribe v3（实验）" to AsrProfile.OpenRouterScribeV3V1,
+        ).forEach { (label, profile) ->
+            compose.onNodeWithText(currentLabel).assertIsDisplayed().performClick()
+            compose.onNodeWithTag("asr-model-list").performScrollToNode(hasText(label))
+            compose.onNodeWithText(label).assertIsDisplayed().performClick()
+            compose.onNodeWithText(label).assertIsDisplayed()
+            compose.runOnIdle {
+                assertEquals(profile, saved?.asrProfile)
+                assertEquals(credential.credentialId, saved?.asrCredentialId)
+            }
+            currentLabel = label
         }
     }
 

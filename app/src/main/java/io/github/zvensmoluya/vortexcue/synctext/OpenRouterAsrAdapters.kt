@@ -51,6 +51,9 @@ internal fun defaultOpenRouterAsrAdapterRegistry() =
             OpenRouterWhisperLargeV3AsrAdapter,
             OpenRouterQwen3Asr17BAdapter,
             OpenRouterMaiTranscribe25Adapter,
+            OpenRouterVoxtral31Adapter(AsrProfile.OpenRouterVoxtralMini31V1),
+            OpenRouterVoxtral31Adapter(AsrProfile.OpenRouterVoxtralSmall31V1),
+            OpenRouterScribeV3Adapter,
         ),
     )
 
@@ -83,7 +86,7 @@ internal object OpenRouterQwen3Asr17BAdapter : OpenRouterAsrAdapter {
     ) =
         OpenRouterParsedAsrResponse(
             timeline = parseSegmentTimeline(root, "Qwen3 ASR"),
-            detectedLanguage = normalizeQwenLanguage(root.detectedLanguage(), requestedLanguage),
+            detectedLanguage = normalizeLanguageTag(root.detectedLanguage(), requestedLanguage),
         )
 }
 
@@ -95,45 +98,91 @@ internal object OpenRouterMaiTranscribe25Adapter : OpenRouterAsrAdapter {
 
     override fun parseResponse(root: JsonObject, requestedLanguage: String?) =
         OpenRouterParsedAsrResponse(
-            timeline = parseWords(root),
+            timeline = parseWordTimeline(root, "MAI"),
             detectedLanguage = normalizeLanguageTag(root.detectedLanguage(), requestedLanguage),
         )
+}
 
-    private fun parseWords(root: JsonObject): List<AsrTimestampedToken> {
-        val words = root["words"]?.let { it as? JsonArray ?: throw timelineFailure("Invalid MAI words") }
-        if (words.isNullOrEmpty()) {
-            // For silence Azure omits words and sends a single blank segment.
-            val emptyTimeline =
-                if ("segments" in root) parseSegmentTimeline(root, "MAI").isEmpty() else words != null
-            if (emptyTimeline && root.string("text")?.isBlank() == true) return emptyList()
-            throw timelineFailure("MAI response omitted word timestamps")
+/** Both Voxtral 3.1 variants accept one granularity and may omit the detected language. */
+private class OpenRouterVoxtral31Adapter(override val profile: AsrProfile) : OpenRouterAsrAdapter {
+    override fun requestSpec(request: AsrRequest) = timestampRequestSpec(request)
+
+    override fun parseResponse(root: JsonObject, requestedLanguage: String?): OpenRouterParsedAsrResponse {
+        val timeline = parseSegmentTimeline(root, profile.modelId)
+        if (timeline.isEmpty() && !root.string("text").isNullOrBlank()) {
+            throw timelineFailure("${profile.modelId} response contained speech without timed segments")
         }
-        val tokens = mutableListOf<AsrTimestampedToken>()
-        for (element in words) {
-            val value = element as? JsonObject ?: throw timelineFailure("Invalid MAI word")
-            val word = value.string("word")?.trim() ?: throw timelineFailure("Missing MAI word")
-            if (word.isEmpty()) continue
-            val start = (value["start"] as? JsonPrimitive)?.doubleOrNull
-            val end = (value["end"] as? JsonPrimitive)?.doubleOrNull
-            if (start == null || end == null || !start.isFinite() || !end.isFinite() || start < 0 || end < start) {
-                throw timelineFailure("Invalid MAI word timestamps")
-            }
-            val startMs = secondsToMilliseconds(start)
-            val endMs = secondsToMilliseconds(end)
-            if (endMs > startMs) {
-                tokens += AsrTimestampedToken(startMs, endMs, word)
-            } else if (tokens.isNotEmpty() && word.none(Char::isLetterOrDigit)) {
-                // Japanese punctuation is a separate zero-length token. Preserve it without extending the cue.
-                val previous = tokens.last()
-                tokens[tokens.lastIndex] = previous.copy(text = previous.text + word)
-            } else {
-                throw timelineFailure("MAI word has no duration")
-            }
-        }
-        if (tokens.isEmpty()) throw timelineFailure("MAI response contained no timed words")
-        return tokens
+        return OpenRouterParsedAsrResponse(timeline, normalizeLanguageTag(root.detectedLanguage(), requestedLanguage))
     }
 }
+
+internal object OpenRouterScribeV3Adapter : OpenRouterAsrAdapter {
+    override val profile = AsrProfile.OpenRouterScribeV3V1
+
+    override fun requestSpec(request: AsrRequest) = timestampRequestSpec(request)
+
+    override fun parseResponse(root: JsonObject, requestedLanguage: String?): OpenRouterParsedAsrResponse {
+        val language = root.detectedLanguage()?.trim()?.lowercase(Locale.ROOT)
+        return OpenRouterParsedAsrResponse(
+            timeline = parseWordTimeline(root, "Scribe v3", mergeZeroDurationWords = true),
+            detectedLanguage = normalizeLanguageTag(language?.let(languageTags::get) ?: language, requestedLanguage),
+        )
+    }
+
+    // OpenRouter can return ISO 639-3 ("jpn") for speech and the requested code ("ja") for silence.
+    private val languageTags by lazy {
+        Locale.getISOLanguages()
+            .filter { it.length == 2 }
+            .mapNotNull { code -> runCatching { Locale.forLanguageTag(code).getISO3Language() to code }.getOrNull() }
+            .toMap() + mapOf("cmn" to "zh", "chi" to "zh")
+    }
+}
+
+private fun parseWordTimeline(
+    root: JsonObject,
+    modelName: String,
+    mergeZeroDurationWords: Boolean = false,
+): List<AsrTimestampedToken> {
+    val words = root["words"]?.let { it as? JsonArray ?: throw timelineFailure("Invalid $modelName words") }
+    if (words.isNullOrEmpty()) {
+        // For silence MAI may omit words and send one blank segment, while Scribe sends two empty arrays.
+        val emptyTimeline =
+            if ("segments" in root) parseSegmentTimeline(root, modelName).isEmpty() else words != null
+        if (emptyTimeline && root.string("text")?.isBlank() == true) return emptyList()
+        throw timelineFailure("$modelName response omitted word timestamps")
+    }
+    val tokens = mutableListOf<AsrTimestampedToken>()
+    for (element in words) {
+        val value = element as? JsonObject ?: throw timelineFailure("Invalid $modelName word")
+        val word = value.string("word")?.trim() ?: throw timelineFailure("Missing $modelName word")
+        if (word.isEmpty()) continue
+        val start = (value["start"] as? JsonPrimitive)?.doubleOrNull
+        val end = (value["end"] as? JsonPrimitive)?.doubleOrNull
+        if (start == null || end == null || !start.isFinite() || !end.isFinite() || start < 0 || end < start) {
+            throw timelineFailure("Invalid $modelName word timestamps")
+        }
+        val startMs = secondsToMilliseconds(start)
+        val endMs = secondsToMilliseconds(end)
+        if (endMs > startMs) {
+            tokens += AsrTimestampedToken(startMs, endMs, word)
+        } else if (tokens.isNotEmpty() && (mergeZeroDurationWords || word.none(Char::isLetterOrDigit))) {
+            // Both models split off punctuation. Scribe also emits occasional zero-length kanji.
+            val previous = tokens.last()
+            tokens[tokens.lastIndex] = previous.copy(text = previous.text + word)
+        } else {
+            throw timelineFailure("$modelName word has no duration")
+        }
+    }
+    if (tokens.isEmpty()) throw timelineFailure("$modelName response contained no timed words")
+    return tokens
+}
+
+internal val AsrProfile.timestampGranularity: String
+    get() =
+        when (timelineStrategy) {
+            AsrTimelineStrategy.Segment -> "segment"
+            AsrTimelineStrategy.Word -> "word"
+        }
 
 private fun OpenRouterAsrAdapter.timestampRequestSpec(request: AsrRequest): OpenRouterAsrRequestSpec {
     require(request.profile == profile) { "$profile adapter cannot handle ${request.profile}" }
@@ -141,11 +190,7 @@ private fun OpenRouterAsrAdapter.timestampRequestSpec(request: AsrRequest): Open
         modelId = profile.modelId,
         language = request.sourceLanguage?.let { LanguageTags.normalize(it).substringBefore('-') },
         responseFormat = "verbose_json",
-        timestampGranularity =
-            when (profile.timelineStrategy) {
-                AsrTimelineStrategy.Segment -> "segment"
-                AsrTimelineStrategy.Word -> "word"
-            },
+        timestampGranularity = profile.timestampGranularity,
     )
 }
 
@@ -179,13 +224,10 @@ private fun timelineFailure(message: String) =
         message = message,
     )
 
-private fun normalizeLanguageTag(detected: String?, requested: String?): String? =
-    detected?.let { runCatching { LanguageTags.normalize(it) }.getOrNull() }
-        ?: LanguageTags.normalizeOrNull(requested)
-
-private fun normalizeQwenLanguage(detected: String?, requested: String?): String? {
+// Different routes for the same model may return either a language name or a code.
+private fun normalizeLanguageTag(detected: String?, requested: String?): String? {
     val raw = detected?.trim()?.takeIf(String::isNotEmpty)
-    val mapped = raw?.lowercase(Locale.ROOT)?.let(QwenLanguageTags::get)
+    val mapped = raw?.lowercase(Locale.ROOT)?.let(LanguageNames::get)
     val normalizedCode =
         raw
             ?.takeIf { it.matches(LanguageCode) }
@@ -205,7 +247,7 @@ private fun JsonObject.string(name: String): String? =
 
 private val LanguageCode = Regex("[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})*")
 
-private val QwenLanguageTags =
+private val LanguageNames =
     mapOf(
         "arabic" to "ar",
         "cantonese" to "yue",
