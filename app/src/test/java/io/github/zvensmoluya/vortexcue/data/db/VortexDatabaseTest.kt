@@ -473,15 +473,7 @@ class VortexDatabaseTest {
 
     @Test
     fun versionNineMigrationCreatesDefaultMembershipAndPreservesDurableData() = runBlocking {
-        val helper =
-            MigrationTestHelper(
-                databasePath = temporaryFolder.root.resolve("migration-v9-v10.db").toPath(),
-                schemaDirectoryPath = File("schemas").toPath(),
-                driver = BundledSQLiteDriver(),
-                databaseClass = VortexDatabase::class,
-                databaseFactory = { VortexDatabase_Impl() },
-                autoMigrationSpecs = emptyList(),
-            )
+        val helper = migrationHelper("migration-v9-v10.db")
         helper.createDatabase(9).use { connection ->
             connection.prepare(
                 "INSERT INTO playlist (playlist_id, name, sort_position, created_at_ms, updated_at_ms, last_played_at_ms) " +
@@ -496,28 +488,11 @@ class VortexDatabaseTest {
                     Triple("ignored-video", "Video", false),
                     Triple("undecided-video", "Video", null),
                     Triple("collected-video", "Video", true),
+                    Triple("calibrated-video", "Video", null),
+                    Triple("queued-video", "Video", null),
                 )
             media.forEachIndexed { index, (contentId, kind, disposition) ->
-                connection.prepare(
-                    "INSERT INTO content (content_id, created_at_ms, subtitle_offset_ms) " +
-                        "VALUES ('$contentId', ${index + 10}, 0)",
-                ).use { it.step() }
-                connection.prepare(
-                    "INSERT INTO content_identity (identity_key, content_id) " +
-                        "VALUES ('identity-$contentId', '$contentId')",
-                ).use { it.step() }
-                connection.prepare(
-                    "INSERT INTO media_locator (locator_id, content_id, identity_key, source_id, uri_value, " +
-                        "display_name, mime_type, title, artist, album, duration_ms, folder, date_added_seconds, " +
-                        "origin, kind, size_bytes, video_width, video_height, availability, seen_generation, updated_at_ms) " +
-                        "VALUES ('locator-$contentId', '$contentId', 'identity-$contentId', NULL, " +
-                        "'content://media/$contentId', '$contentId', NULL, '$contentId', NULL, NULL, 1000, " +
-                        "'Music', ${index + 10}, 'MediaStore', '$kind', 10, 0, 0, 'Available', 1, 10)",
-                ).use { it.step() }
-                connection.prepare(
-                    "INSERT INTO active_media_locator (content_id, locator_id) " +
-                        "VALUES ('$contentId', 'locator-$contentId')",
-                ).use { it.step() }
+                connection.insertIndexedMedia(contentId, kind, "MediaStore", index + 10)
                 disposition?.let { collected ->
                     connection.prepare(
                         "INSERT INTO content_disposition (content_id, is_collected, decided_at_ms) " +
@@ -525,6 +500,8 @@ class VortexDatabaseTest {
                     ).use { it.step() }
                 }
             }
+            connection.execSQL("UPDATE content SET subtitle_offset_ms = -250 WHERE content_id = 'calibrated-video'")
+            connection.execSQL("INSERT INTO current_queue_entry VALUES ('queued-video', 0, 1)")
             connection.prepare(
                 "INSERT INTO playlist_item (playlist_id, content_id, sort_position, added_at_ms) VALUES " +
                     "('alpha', 'shared-audio', 0, 20), ('beta', 'shared-audio', 0, 21), " +
@@ -584,6 +561,11 @@ class VortexDatabaseTest {
                 assertTrue(statement.step())
                 assertEquals(0L, statement.getLong(0))
             }
+            connection.assertMediaIndexes(
+                "orphan-audio", "shared-audio", "orphan-audio-older", "ignored-video", "collected-video",
+                "calibrated-video", "queued-video",
+            )
+            connection.assertForeignKeyViolations(0)
         }
     }
 
@@ -888,6 +870,77 @@ class VortexDatabaseTest {
     }
 
     @Test
+    fun directUpgradeFromNineRunsBothVideoCleanupsAndKeepsMixedLocators() = runBlocking {
+        val helper = migrationHelper("migration-v9-v19.db")
+        helper.createDatabase(9).use { connection ->
+            connection.insertIndexedMedia("stale", "Video", "MediaStore")
+            connection.insertIndexedMedia("mixed", "Video", "MediaStore")
+            connection.insertLocator("picked", "mixed", "Video", "OpenDocument", 11)
+        }
+
+        val migrations = listOf(
+            MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14,
+            MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19,
+        )
+        helper.runMigrationsAndValidate(19, migrations).use { connection ->
+            connection.prepare("SELECT locator_id FROM media_locator ORDER BY locator_id").use { statement ->
+                val ids = buildList { while (statement.step()) add(statement.getText(0)) }
+                assertEquals(listOf("locator-mixed", "locator-picked"), ids)
+            }
+            connection.assertForeignKeyViolations(0)
+        }
+    }
+
+    @Test
+    fun versionEighteenRemovesOnlyStaleScannedVideoIndexes() = runBlocking {
+        val helper = migrationHelper("migration-v18-v19.db")
+        helper.createDatabase(18).use { connection ->
+            connection.insertIndexedMedia("old-system", "Video", "MediaStore")
+            connection.insertIndexedMedia("old-folder", "Video", "DocumentTree")
+            connection.insertIndexedMedia("system", "Video", "MediaStore")
+            connection.insertIndexedMedia("folder", "Video", "DocumentTree")
+            connection.insertIndexedMedia("picked", "Video", "OpenDocument")
+            connection.insertIndexedMedia("audio", "Audio", "MediaStore")
+            // Recreate the pre-fix v9 migration, which deleted parents before cascades were enabled.
+            connection.execSQL("PRAGMA foreign_keys = OFF")
+            connection.execSQL("DELETE FROM content WHERE content_id IN ('old-system', 'old-folder')")
+            connection.assertForeignKeyViolations(4)
+        }
+
+        helper.runMigrationsAndValidate(19, listOf(MIGRATION_18_19)).use { connection ->
+            connection.assertMediaIndexes("system", "folder", "picked", "audio")
+            connection.assertForeignKeyViolations(0)
+        }
+    }
+
+    @Test
+    fun versionEighteenPreservesOrphanedIndexesOutsideTheLegacyCleanup() = runBlocking {
+        val helper = migrationHelper("migration-v18-v19-protected.db")
+        helper.createDatabase(18).use { connection ->
+            insertPausedTask(connection)
+            connection.insertIndexedMedia("picked", "Video", "OpenDocument")
+            connection.insertIndexedMedia("audio", "Audio", "MediaStore")
+            connection.insertIndexedMedia("alias", "Video", "MediaStore")
+            connection.insertIndexedMedia("frozen", "Video", "DocumentTree")
+            connection.insertIndexedMedia("stale", "Video", "MediaStore")
+            connection.execSQL("INSERT INTO content_redirect VALUES ('alias', 'content', 1)")
+            connection.execSQL(
+                """
+                INSERT INTO generation_task_snapshot (
+                    task_id, input_kind, presentation_mode, allow_metered_network, submitted_at_ms, media_locator_id
+                ) VALUES ('task', 'Audio', 'TargetOnly', 0, 1, 'locator-frozen')
+                """.trimIndent(),
+            )
+            connection.execSQL("PRAGMA foreign_keys = OFF")
+            connection.execSQL("DELETE FROM content WHERE content_id <> 'content'")
+        }
+
+        helper.runMigrationsAndValidate(19, listOf(MIGRATION_18_19)).use { connection ->
+            connection.assertMediaIndexes("picked", "audio", "alias", "frozen")
+        }
+    }
+
+    @Test
     fun versionSixIsDestructivelyRebuiltAsVersionNine() = runBlocking {
         val path = temporaryFolder.root.resolve("migration-v6-v9.db").toPath()
         val helper =
@@ -914,6 +967,55 @@ class VortexDatabaseTest {
         assertNull(rebuilt.contentDao().content("old-content"))
         assertTrue(rebuilt.textStorageDao().artifacts().isEmpty())
         rebuilt.close()
+    }
+
+    private fun migrationHelper(fileName: String) =
+        MigrationTestHelper(
+            databasePath = temporaryFolder.root.resolve(fileName).toPath(),
+            schemaDirectoryPath = File("schemas").toPath(),
+            driver = BundledSQLiteDriver(),
+            databaseClass = VortexDatabase::class,
+            databaseFactory = { VortexDatabase_Impl() },
+            autoMigrationSpecs = emptyList(),
+        )
+
+    private fun SQLiteConnection.insertIndexedMedia(id: String, kind: String, origin: String, added: Int = 10) {
+        execSQL("INSERT INTO content (content_id, created_at_ms, subtitle_offset_ms) VALUES ('$id', $added, 0)")
+        insertLocator(id, id, kind, origin, added)
+        execSQL("INSERT INTO active_media_locator (content_id, locator_id) VALUES ('$id', 'locator-$id')")
+    }
+
+    private fun SQLiteConnection.insertLocator(id: String, contentId: String, kind: String, origin: String, added: Int) {
+        execSQL("INSERT INTO content_identity (identity_key, content_id) VALUES ('identity-$id', '$contentId')")
+        execSQL(
+            """
+            INSERT INTO media_locator (
+                locator_id, content_id, identity_key, uri_value, display_name, title, duration_ms,
+                folder, date_added_seconds, origin, kind, size_bytes, video_width, video_height,
+                availability, seen_generation, updated_at_ms
+            ) VALUES (
+                'locator-$id', '$contentId', 'identity-$id', 'content://media/$id', '$id', '$id', 1000,
+                'Music', $added, '$origin', '$kind', 10, 0, 0, 'Available', 1, 10
+            )
+            """.trimIndent(),
+        )
+    }
+
+    private fun SQLiteConnection.assertMediaIndexes(vararg expected: String) {
+        for (table in listOf("content_identity", "media_locator", "active_media_locator")) {
+            prepare("SELECT content_id FROM $table ORDER BY content_id").use { statement ->
+                val ids = buildList { while (statement.step()) add(statement.getText(0)) }
+                assertEquals(table, expected.sorted(), ids)
+            }
+        }
+    }
+
+    private fun SQLiteConnection.assertForeignKeyViolations(expected: Int) {
+        prepare("PRAGMA foreign_key_check").use { statement ->
+            var count = 0
+            while (statement.step()) count++
+            assertEquals(expected, count)
+        }
     }
 
     private fun insertPausedTask(connection: SQLiteConnection) {

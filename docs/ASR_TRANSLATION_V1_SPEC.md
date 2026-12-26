@@ -65,7 +65,7 @@ V1 不包含：
 
 ## 3. 持久化、Revision 与私有资产
 
-Room v18 使用关系表表达 credential metadata、scheme、task、不可变 task snapshot、attempt、ASR window、source preparation checkpoint、translation batch、request attempt、generated slot / result、runner lease、queue control、diagnostic event、Artifact metadata、Timeline revision 和 revision-artifact manifest。任务表额外保存可变的计费网络许可和当前网络等待原因，不通过改写 immutable snapshot 表达运行期授权。不得重新引入聚合 JSON 快照或把完整 cue 正文存入 Room。
+Room v19 使用关系表表达 credential metadata、scheme、task、不可变 task snapshot、attempt、ASR window、source preparation checkpoint、translation batch、request attempt、generated slot / result、runner lease、queue control、diagnostic event、Artifact metadata、Timeline revision 和 revision-artifact manifest。任务表额外保存可变的计费网络许可和当前网络等待原因，不通过改写 immutable snapshot 表达运行期授权。不得重新引入聚合 JSON 快照或把完整 cue 正文存入 Room。
 
 正文统一保存到 `noBackupFilesDir/text_artifacts/<kind>/<prefix>/<artifactId>.bin`。Artifact ID 是完整确定性 envelope 的 SHA-256；envelope 包含 magic、schema / codec / canonicalizer version、kind 和长度前缀 payload。decoder 必须拒绝未知版本、损坏、截断和 metadata/hash 不一致。SRT / VTT / ASS / LRC 仅是导入边界格式，不再作为内部 checkpoint 或 result 协议。
 

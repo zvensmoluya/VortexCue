@@ -131,11 +131,13 @@ Normal Player 的主体固定为“上一句弱化 / 当前句主视觉 / 下一
 
 ## 8. 数据与迁移
 
-Room 当前 schema 为 v18。`Work`、`WorkPart` 和作品进度独立持久化；`playlist_entry` 统一引用 Work 或 Content；Current Queue 保存可空的来源 Work/歌单入口上下文。v10→v11 保留旧歌单及顺序并迁移为 Content 入口，不自动创建 Work。`playlist.system_role` 继续唯一标识默认收藏。来源卡片由可用音频 locator 的 `sourceId + inferred work root` 动态聚合，RJ 根作为可信作品候选边界。
+Room 当前 schema 为 v19。`Work`、`WorkPart` 和作品进度独立持久化；`playlist_entry` 统一引用 Work 或 Content；Current Queue 保存可空的来源 Work/歌单入口上下文。v10→v11 保留旧歌单及顺序并迁移为 Content 入口，不自动创建 Work。`playlist.system_role` 继续唯一标识默认收藏。来源卡片由可用音频 locator 的 `sourceId + inferred work root` 动态聚合，RJ 根作为可信作品候选边界。
 
 v7→v8 通过自动迁移保留任务、结果和手测诊断数据，v8→v9 手动把旧虚拟文件夹和单归属成员关系迁移为同名多对多歌单。v9→v10 建立并保护默认收藏；v10→v11 把旧歌单成员无损迁移为 Content 类型 `playlist_entry`，为 Queue 增加来源上下文，作品表保持为空；v11→v12 保存翻译思考强度；v12→v13 新增独立的 `generation_runtime_status`，持久化正在发生的阶段事实，但不改变只按已提交 Artifact 推进的任务进度；v13→v14 为任务快照冻结媒体 locator、输入 source revision/hash 和预期切换的文字轨；v14→v15 新增 `source_preparation_checkpoint`，并在 attempt 中冻结 preparation policy version 与 prompt hash；v15→v16 保存 OpenRouter 翻译路由并冻结到 attempt。v16→v17 增加独立的 ASR 路由和请求提供商名称，旧配置和进行中的任务继续自动路由。现有多归属、播放时间、同步文字和忽略状态保持；旧 RJ 不自动吸收，用户可删除旧歌单后重新导入。v6 及其他不兼容版本仍允许破坏性重建。
 
 v17→v18 在 `generation_attempt` 新增 `translation_request_count`，按每个 attempt 仍保留的 `Translating` 请求条数初始化。旧版未写入或已清理的请求无法追溯。
+
+v9→v10 清理未收录、未忽略且没有其他使用记录的旧扫描视频时，先显式删除关联索引，再删除内容记录。v18→v19 仅清理已失去内容记录、且全部来自系统或文件夹扫描的视频索引。两条路径都保留音频、单文件导入，以及仍被歌单、作品、播放状态、重定向、同步文字或任务引用的数据。迁移不访问或删除原始媒体和字幕文件。
 
 重建清理应用私有旧字幕缓存、旧 result/checkpoint VTT、孤立凭据文件和旧的 Home shortcut 数据；保留 Settings、用户原始媒体和 SAF 外部字幕文件。数据库不再把 `lastSurface` 当作启动入口；`PlayerSurface` 只管理运行期 Normal/Calibration/Glow 层级。
 
@@ -155,7 +157,7 @@ v17→v18 在 `generation_attempt` 新增 `translation_request_count`，按每�
 
 ## 9. 验收
 
-自动化覆盖：默认收藏保护、异构歌单引用、Work/Part 所有权、RJ 识别、格式副本合并、语义版本隔离、显式整理旧内容、作品队列展开与进度上下文；系统与文件夹只发现音频、位置稳定分组和自然排序；字幕 canonicalization、Source Preparation patch/协议、Artifact 审计与 GC；Room 首次创建、v7→v8、v8→v9、v9→v10、v10→v11、v11→v12、v12→v13、v13→v14、v14→v15、v15→v16、v16→v17、v17→v18 保留迁移与不兼容版本破坏性重建。
+自动化覆盖：默认收藏保护、异构歌单引用、Work/Part 所有权、RJ 识别、格式副本合并、语义版本隔离、显式整理旧内容、作品队列展开与进度上下文；系统与文件夹只发现音频、位置稳定分组和自然排序；字幕 canonicalization、Source Preparation patch/协议、Artifact 审计与 GC；Room 首次创建、v7→v8、v8→v9、v9→v10、v10→v11、v11→v12、v12→v13、v13→v14、v14→v15、v15→v16、v16→v17、v17→v18、v18→v19 保留迁移、v9→v19 跨版本升级、旧扫描视频索引清理、外键完整性及不兼容版本破坏性重建。
 
 Compose UI 覆盖四 Tab、统一歌单列表中的作品与作品详情、混合歌单、全部内容、可信 RJ 作品导入、普通来源多目标导入、Mini Player、Queue、配置校验和 Back Stack。默认验证命令：
 

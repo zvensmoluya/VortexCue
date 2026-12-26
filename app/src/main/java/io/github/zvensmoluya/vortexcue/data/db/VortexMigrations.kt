@@ -128,25 +128,7 @@ internal val MIGRATION_9_10 =
                   )
                 """.trimIndent(),
             )
-            connection.execSQL(
-                """
-                DELETE FROM `content`
-                WHERE `content_id` IN (
-                    SELECT c.`content_id`
-                    FROM `content` c
-                    JOIN `active_media_locator` a ON a.`content_id` = c.`content_id`
-                    JOIN `media_locator` l ON l.`locator_id` = a.`locator_id`
-                    LEFT JOIN `content_disposition` d ON d.`content_id` = c.`content_id`
-                    WHERE d.`content_id` IS NULL
-                      AND l.`kind` = 'Video'
-                      AND l.`origin` IN ('MediaStore', 'DocumentTree')
-                      AND NOT EXISTS (SELECT 1 FROM `playlist_item` i WHERE i.`content_id` = c.`content_id`)
-                      AND NOT EXISTS (SELECT 1 FROM `current_queue_entry` q WHERE q.`content_id` = c.`content_id`)
-                      AND NOT EXISTS (SELECT 1 FROM `recent_entry` r WHERE r.`content_id` = c.`content_id`)
-                      AND NOT EXISTS (SELECT 1 FROM `current_draft` x WHERE x.`content_id` = c.`content_id`)
-                )
-                """.trimIndent(),
-            )
+            connection.removeUnusedScannedVideos(orphanedOnly = false)
             connection.execSQL(
                 """
                 CREATE TABLE IF NOT EXISTS `import_source_preference` (
@@ -414,3 +396,65 @@ internal val MIGRATION_17_18 =
             )
         }
     }
+
+internal val MIGRATION_18_19 =
+    object : Migration(18, 19) {
+        override suspend fun migrate(connection: SQLiteConnection) {
+            connection.removeUnusedScannedVideos(orphanedOnly = true)
+        }
+    }
+
+// Room enables foreign keys in onOpen, after migration. Freeze the IDs before deleting
+// locators and explicitly remove children first, even on connections without cascades.
+private fun SQLiteConnection.removeUnusedScannedVideos(orphanedOnly: Boolean) {
+    val candidates =
+        if (orphanedOnly) {
+            // Repair only indexes left behind by the original v9 -> v10 migration.
+            """
+            SELECT content_id FROM media_locator
+            EXCEPT SELECT content_id FROM content
+            EXCEPT SELECT content_id FROM playlist_entry
+            EXCEPT SELECT content_id FROM work_part
+            EXCEPT SELECT content_id FROM work_progress
+            EXCEPT SELECT l.content_id FROM media_locator l
+                JOIN generation_task_snapshot s ON s.media_locator_id = l.locator_id
+            """
+        } else {
+            """
+            SELECT c.content_id FROM content c
+            JOIN active_media_locator a ON a.content_id = c.content_id
+            JOIN media_locator l ON l.content_id = a.content_id AND l.locator_id = a.locator_id
+            WHERE c.subtitle_offset_ms = 0
+            EXCEPT SELECT content_id FROM playlist_item
+            """
+        }
+    execSQL(
+        """
+        CREATE TEMP TABLE unused_scanned_video AS
+        $candidates
+        EXCEPT SELECT content_id FROM media_locator
+            WHERE kind <> 'Video' OR origin NOT IN ('MediaStore', 'DocumentTree')
+        EXCEPT SELECT alias_content_id FROM content_redirect
+        EXCEPT SELECT canonical_content_id FROM content_redirect
+        EXCEPT SELECT content_id FROM content_disposition
+        EXCEPT SELECT content_id FROM current_queue_entry
+        EXCEPT SELECT current_content_id FROM current_playback_session
+        EXCEPT SELECT content_id FROM current_draft
+        EXCEPT SELECT content_id FROM recent_entry
+        EXCEPT SELECT content_id FROM timed_text_track
+        EXCEPT SELECT content_id FROM text_selection
+        EXCEPT SELECT content_id FROM discovered_text_candidate
+        EXCEPT SELECT content_id FROM text_import_operation
+        EXCEPT SELECT content_id FROM timeline_revision
+        EXCEPT SELECT content_id FROM generation_task
+        EXCEPT SELECT content_id FROM generated_text_slot
+        EXCEPT SELECT content_id FROM generated_text_result
+        """.trimIndent(),
+    )
+    val match = "content_id IN (SELECT content_id FROM unused_scanned_video)"
+    execSQL("DELETE FROM active_media_locator WHERE $match")
+    execSQL("DELETE FROM media_locator WHERE $match")
+    execSQL("DELETE FROM content_identity WHERE $match")
+    if (!orphanedOnly) execSQL("DELETE FROM content WHERE $match")
+    execSQL("DROP TABLE unused_scanned_video")
+}
