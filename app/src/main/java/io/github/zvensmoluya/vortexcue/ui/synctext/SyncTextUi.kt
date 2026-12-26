@@ -104,14 +104,13 @@ import io.github.zvensmoluya.vortexcue.synctext.AsrProvider
 import io.github.zvensmoluya.vortexcue.synctext.AudioTrackInfo
 import io.github.zvensmoluya.vortexcue.synctext.CredentialMetadata
 import io.github.zvensmoluya.vortexcue.synctext.CredentialPurpose
-import io.github.zvensmoluya.vortexcue.synctext.DiscoveredTranslationModel
 import io.github.zvensmoluya.vortexcue.synctext.GenerationInput
 import io.github.zvensmoluya.vortexcue.synctext.LanguageTags
 import io.github.zvensmoluya.vortexcue.synctext.OpenRouterProviderOption
 import io.github.zvensmoluya.vortexcue.synctext.OpenRouterRoutingMode
 import io.github.zvensmoluya.vortexcue.synctext.OpenRouterRoutingPolicy
-import io.github.zvensmoluya.vortexcue.synctext.SyncTextConfig
 import io.github.zvensmoluya.vortexcue.synctext.TextPresentationMode
+import io.github.zvensmoluya.vortexcue.synctext.TranslationConnection
 import io.github.zvensmoluya.vortexcue.synctext.TranslationProtocol
 import io.github.zvensmoluya.vortexcue.synctext.TranslationReasoningLevel
 import io.github.zvensmoluya.vortexcue.synctext.isOfficialOpenRouterAsrEndpoint
@@ -132,10 +131,11 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
-private val ConfigControlHeight = 58.dp
-private val ConfigControlShape = RoundedCornerShape(8.dp)
+internal val ConfigControlHeight = 58.dp
+internal val ConfigControlShape = RoundedCornerShape(8.dp)
 private val ConnectionActionShape = RoundedCornerShape(12.dp)
 private const val ConnectionSuccessFeedbackMillis = 900L
 
@@ -175,15 +175,50 @@ fun SyncTextUiHost(
 }
 
 private data class TranslationPageDraft(
-    val protocol: TranslationProtocol,
-    val endpoint: String,
-    val model: String,
-    val reasoningLevel: TranslationReasoningLevel,
-    val openRouterRouting: OpenRouterRoutingPolicy,
-    val credentialId: String?,
-    val secret: String,
-    val targetLanguage: String,
+    val protocol: TranslationProtocol = TranslationProtocol.Responses,
+    val endpoint: String = "",
+    val model: String = "",
+    val reasoningLevel: TranslationReasoningLevel = TranslationReasoningLevel.Off,
+    val openRouterRouting: OpenRouterRoutingPolicy = OpenRouterRoutingPolicy(),
+    val credentialId: String? = null,
+    val userAgent: String? = null,
+    val targetLanguage: String = "zh-CN",
 )
+
+private fun TranslationConnection.selectModel(model: String, targetLanguage: String): TranslationPageDraft {
+    val preference = models.firstOrNull { it.model == model }
+    return TranslationPageDraft(
+        protocol = protocol,
+        endpoint = endpoint,
+        model = model,
+        reasoningLevel = preference?.reasoningLevel ?: TranslationReasoningLevel.Off,
+        openRouterRouting = preference?.routing ?: OpenRouterRoutingPolicy(),
+        credentialId = credentialId,
+        userAgent = userAgent,
+        targetLanguage = targetLanguage,
+    )
+}
+
+private fun SyncTextUiState.savedTranslation(): TranslationPageDraft {
+    config?.let { active ->
+        return TranslationPageDraft(
+            protocol = active.translationProtocol,
+            endpoint = active.translationEndpoint.orEmpty(),
+            model = active.translationModel.orEmpty(),
+            reasoningLevel = active.translationReasoningLevel,
+            openRouterRouting = active.openRouterRouting,
+            credentialId = active.translationCredentialId,
+            userAgent = active.translationUserAgent,
+            targetLanguage = active.targetLanguage,
+        )
+    }
+    // A translation connection may be configured before the ASR key exists.
+    for (connection in translationConnections) {
+        val selected = connection.models.firstOrNull { it.isSelected } ?: continue
+        return connection.selectModel(selected.model, requireNotNull(selected.selectedTargetLanguage))
+    }
+    return TranslationPageDraft()
+}
 
 private data class AsrPageDraft(
     val profile: AsrProfile,
@@ -214,36 +249,29 @@ internal fun SyncTextConfigPage(
     }
     val translationListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
     val asrListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
-    var translationDraft by remember(existing?.configId) {
-        mutableStateOf(
-            TranslationPageDraft(
-                protocol = existing?.translationProtocol ?: TranslationProtocol.Responses,
-                endpoint = existing?.translationEndpoint?.toBaseUrl()
-                    ?: TranslationProtocol.Responses.defaultBaseUrl(),
-                model = existing?.translationModel.orEmpty(),
-                reasoningLevel = existing?.translationReasoningLevel ?: TranslationReasoningLevel.Off,
-                openRouterRouting = existing?.openRouterRouting ?: OpenRouterRoutingPolicy(),
-                credentialId = existing?.translationCredentialId,
-                secret = "",
-                targetLanguage = existing?.targetLanguage ?: "zh-CN",
-            ),
+    var localTranslation by remember(existing?.configId) { mutableStateOf<TranslationPageDraft?>(null) }
+    val translationDraft = localTranslation ?: state.savedTranslation()
+    var modelSheetVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(state.connectionChange?.requestId) {
+        val result = state.connectionChange ?: return@LaunchedEffect
+        if (result.error == null && result.previousId != null && result.previousId == localTranslation?.credentialId) {
+            localTranslation = null
+            lastCommittedDraft = null
+        }
+    }
+    val savedAsr = remember(existing) {
+        AsrPageDraft(
+            profile = existing?.asrProfile ?: AsrProfile.OpenRouterWhisperV1,
+            endpoint = existing?.asrEndpoint ?: AsrProfile.OpenRouterWhisperV1.provider.defaultEndpoint,
+            openRouterRouting = existing?.asrOpenRouterRouting ?: OpenRouterRoutingPolicy(),
+            credentialId = existing?.asrCredentialId,
+            secret = "",
         )
     }
-    var asrDraft by remember(existing?.configId) {
-        mutableStateOf(
-            AsrPageDraft(
-                profile = existing?.asrProfile ?: AsrProfile.OpenRouterWhisperV1,
-                endpoint = existing?.asrEndpoint ?: AsrProfile.OpenRouterWhisperV1.provider.defaultEndpoint,
-                openRouterRouting = existing?.asrOpenRouterRouting ?: OpenRouterRoutingPolicy(),
-                credentialId = existing?.asrCredentialId,
-                secret = "",
-            ),
-        )
-    }
+    var asrDraft by remember(existing?.configId) { mutableStateOf(savedAsr) }
+    var pendingAsrSave by remember { mutableStateOf<Pair<AsrProvider, String>?>(null) }
     val asrCredentials = credentialsFor(state.credentials, CredentialPurpose.Asr)
-    val translationCredentials = credentialsFor(state.credentials, CredentialPurpose.Translation)
     var asrCredentialInitialized by remember(existing?.configId) { mutableStateOf(false) }
-    var translationCredentialInitialized by remember(existing?.configId) { mutableStateOf(false) }
     LaunchedEffect(asrCredentials) {
         if (asrCredentials.isEmpty()) return@LaunchedEffect
         if (!asrCredentialInitialized) {
@@ -257,21 +285,7 @@ internal fun SyncTextConfigPage(
             asrDraft = asrDraft.copy(credentialId = null)
         }
     }
-    LaunchedEffect(translationCredentials) {
-        if (translationCredentials.isEmpty()) return@LaunchedEffect
-        if (!translationCredentialInitialized) {
-            translationCredentialInitialized = true
-            if (translationDraft.credentialId == null) {
-                translationDraft = translationDraft.copy(credentialId = translationCredentials.first().credentialId)
-            }
-        } else if (translationDraft.credentialId != null &&
-            translationDraft.credentialId !in translationCredentials.map { it.credentialId }
-        ) {
-            translationDraft = translationDraft.copy(credentialId = null)
-        }
-    }
     val asrSavedCredential = state.credentials.firstOrNull { it.credentialId == asrDraft.credentialId }
-    val translationSavedCredential = state.credentials.firstOrNull { it.credentialId == translationDraft.credentialId }
     val focusManager = LocalFocusManager.current
     fun fullDraft(
         translation: TranslationPageDraft = translationDraft,
@@ -287,7 +301,7 @@ internal fun SyncTextConfigPage(
             asrSecret = null,
             translationProtocol = translation.protocol,
             translationEndpoint = translation.endpoint,
-            translationUserAgent = existing?.translationUserAgent,
+            translationUserAgent = translation.userAgent,
             translationModel = translation.model,
             translationReasoningLevel = translation.reasoningLevel,
             openRouterRouting = translation.openRouterRouting,
@@ -306,72 +320,70 @@ internal fun SyncTextConfigPage(
         lastCommittedDraft = draft
         onAction(SyncTextAction.SaveConfig(existing?.configId, draft))
     }
-    fun saveCredential(
-        purpose: CredentialPurpose,
-        credentialId: String?,
-        secret: String,
-    ) {
-        onAction(
-            SyncTextAction.SaveCredential(
-                credentialId = credentialId,
-                name = if (purpose == CredentialPurpose.Asr) asrDraft.profile.provider.displayName else "翻译服务",
-                purpose = purpose,
-                secret = secret,
-            ),
-        )
-    }
-    fun discoverModels(translation: TranslationPageDraft = translationDraft) {
-        if (isHttpsEndpoint(translation.endpoint) &&
-            (translation.credentialId != null || translation.secret.isNotBlank())
-        ) {
+    fun changeTranslation(next: TranslationPageDraft) {
+        localTranslation = next
+        if (fullDraft(translation = next).isComplete()) {
+            commitDraft(translation = next)
+        } else if (existing != null) {
+            // A half-edited ASR service must not block a translation switch or receive
+            // the old ASR key. Keep its draft separate and reuse the entire saved ASR.
+            commitDraft(translation = next, asr = savedAsr)
+        } else if (next.credentialId != null && next.model.isNotBlank() && next.openRouterRouting.hasProviderIfRequired()) {
             onAction(
-                SyncTextAction.DiscoverTranslationModels(
-                    translation.protocol,
-                    translation.endpoint,
-                    translation.credentialId,
-                    translation.secret.takeIf(String::isNotBlank),
+                SyncTextAction.RememberTranslationModel(
+                    next.credentialId, next.model, next.reasoningLevel, next.openRouterRouting, next.targetLanguage,
                 ),
             )
         }
     }
     fun discoverOpenRouterProviders(translation: TranslationPageDraft = translationDraft) {
         if (translation.model.isBlank() || !isOfficialOpenRouterEndpoint(translation.endpoint)) return
-        if (translation.credentialId == null && translation.secret.isBlank()) return
+        if (translation.credentialId == null) return
         onAction(
             SyncTextAction.DiscoverOpenRouterProviders(
                 endpoint = translation.endpoint,
                 model = translation.model,
                 credentialId = translation.credentialId,
-                apiKey = translation.secret.takeIf(String::isNotBlank),
+                apiKey = null,
             ),
         )
     }
+    val commitLatestDraft by rememberUpdatedState { commitDraft() }
     LaunchedEffect(pagerState) {
-        snapshotFlow { pagerState.settledPage }.collect { page ->
+        snapshotFlow { pagerState.settledPage }.drop(1).collect {
             focusManager.clearFocus(force = true)
-            commitDraft()
+            commitLatestDraft()
         }
     }
     LaunchedEffect(state.credentialSave?.requestId) {
         val result = state.credentialSave ?: return@LaunchedEffect
-        if (!result.success || result.credentialId == null) return@LaunchedEffect
-        when (result.purpose) {
-            CredentialPurpose.Asr -> {
-                val next = asrDraft.copy(credentialId = result.credentialId, secret = "")
-                asrDraft = next
-                commitDraft(asr = next)
-            }
-            CredentialPurpose.Translation -> {
-                val next = translationDraft.copy(credentialId = result.credentialId, secret = "")
-                translationDraft = next
-                commitDraft(translation = next)
-            }
-            CredentialPurpose.Shared -> Unit
-        }
+        if (result.purpose != CredentialPurpose.Asr) return@LaunchedEffect
+        val submitted = pendingAsrSave ?: return@LaunchedEffect
+        pendingAsrSave = null
+        if (!result.success || result.credentialId == null ||
+            submitted != (asrDraft.profile.provider to asrDraft.endpoint)
+        ) return@LaunchedEffect
+        val next = asrDraft.copy(credentialId = result.credentialId, secret = "")
+        asrDraft = next
+        commitDraft(asr = next)
     }
-    val commitLatestDraft by rememberUpdatedState { commitDraft() }
     DisposableEffect(Unit) {
         onDispose { commitLatestDraft() }
+    }
+    if (modelSheetVisible) {
+        TranslationModelSheet(
+            state = state,
+            selectedCredentialId = translationDraft.credentialId,
+            selectedModel = translationDraft.model,
+            onAction = onAction,
+            onSelect = { connection, model ->
+                modelSheetVisible = false
+                if (connection.credentialId != translationDraft.credentialId || model != translationDraft.model) {
+                    changeTranslation(connection.selectModel(model, translationDraft.targetLanguage))
+                }
+            },
+            onDismiss = { modelSheetVisible = false },
+        )
     }
     Column(modifier = Modifier.fillMaxSize()) {
         PagerTabs(
@@ -399,31 +411,18 @@ internal fun SyncTextConfigPage(
                 0 ->
                     TranslationPage(
                         draft = translationDraft,
-                        availableModels = state.availableTranslationModels,
-                        loadingModels = state.loadingTranslationModels,
-                        modelsError = state.translationModelsError,
+                        connectionLabel = state.translationConnections
+                            .firstOrNull { it.credentialId == translationDraft.credentialId }
+                            ?.displayLabel(state),
                         availableProviders = state.availableOpenRouterProviders,
                         loadingProviders = state.loadingOpenRouterProviders,
                         providersError = state.openRouterProvidersError,
                         connectionTest = state.translationConnectionTest,
                         busy = state.busy || state.configSaving,
-                        hasSavedKey = translationSavedCredential != null,
-                        credentialSaveError = state.credentialSave
-                            ?.takeIf { it.purpose == CredentialPurpose.Translation && !it.success }
-                            ?.message,
-                        saveCompletedRequestId = state.credentialSave
-                            ?.takeIf { it.purpose == CredentialPurpose.Translation && it.success }
-                            ?.requestId,
                         listState = translationListState,
-                        onDraftChanged = { translationDraft = it },
-                        onCommit = { next -> commitDraft(translation = next) },
-                        onDiscoverModels = { next -> discoverModels(next) },
-                        onDiscoverProviders = { next -> discoverOpenRouterProviders(next) },
-                        onSaveCredential = { value ->
-                            val next = translationDraft.copy(secret = value)
-                            translationDraft = next
-                            saveCredential(CredentialPurpose.Translation, next.credentialId, value)
-                        },
+                        onChange = ::changeTranslation,
+                        onChooseModel = { modelSheetVisible = true },
+                        onDiscoverProviders = { discoverOpenRouterProviders(translationDraft) },
                         onTest = { fingerprint ->
                             onAction(
                                 SyncTextAction.TestTranslationConnection(
@@ -433,12 +432,11 @@ internal fun SyncTextConfigPage(
                                     translationDraft.reasoningLevel,
                                     translationDraft.openRouterRouting,
                                     translationDraft.credentialId,
-                                    translationDraft.secret.takeIf(String::isNotBlank),
+                                    null,
                                     fingerprint,
                                 ),
                             )
                         },
-                        onTextInputFocusChanged = { textInputFocused = it },
                     )
                 else ->
                     AsrPage(
@@ -462,7 +460,12 @@ internal fun SyncTextConfigPage(
                         onSaveCredential = { value ->
                             val next = asrDraft.copy(secret = value)
                             asrDraft = next
-                            saveCredential(CredentialPurpose.Asr, next.credentialId, value)
+                            pendingAsrSave = next.profile.provider to next.endpoint
+                            onAction(
+                                SyncTextAction.SaveCredential(
+                                    next.credentialId, next.profile.provider.displayName, CredentialPurpose.Asr, value,
+                                ),
+                            )
                         },
                         onTest = { fingerprint ->
                             onAction(
@@ -613,25 +616,17 @@ private fun PagerTabs(
 @Composable
 private fun TranslationPage(
     draft: TranslationPageDraft,
-    availableModels: List<DiscoveredTranslationModel>,
-    loadingModels: Boolean,
-    modelsError: String?,
+    connectionLabel: String?,
     availableProviders: List<OpenRouterProviderOption>,
     loadingProviders: Boolean,
     providersError: String?,
     connectionTest: ConnectionTestUiState,
     busy: Boolean,
-    hasSavedKey: Boolean,
-    credentialSaveError: String?,
-    saveCompletedRequestId: Long?,
     listState: LazyListState,
-    onDraftChanged: (TranslationPageDraft) -> Unit,
-    onCommit: (TranslationPageDraft) -> Unit,
-    onDiscoverModels: (TranslationPageDraft) -> Unit,
-    onDiscoverProviders: (TranslationPageDraft) -> Unit,
-    onSaveCredential: (String) -> Unit,
+    onChange: (TranslationPageDraft) -> Unit,
+    onChooseModel: () -> Unit,
+    onDiscoverProviders: () -> Unit,
     onTest: (String) -> Unit,
-    onTextInputFocusChanged: (Boolean) -> Unit,
 ) {
     val fingerprint = draft.translationFingerprint()
     val stale = connectionTest.testedFingerprint != null && connectionTest.testedFingerprint != fingerprint
@@ -646,55 +641,18 @@ private fun TranslationPage(
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
         item {
-            ProtocolPicker(
-                value = draft.protocol,
-                onValueChange = { candidate ->
-                    val wasDefault = draft.endpoint == draft.protocol.defaultBaseUrl() || draft.endpoint == draft.protocol.defaultEndpoint()
-                    val next = draft.copy(
-                        protocol = candidate,
-                        endpoint = if (wasDefault) candidate.defaultBaseUrl() else draft.endpoint,
-                    )
-                    onDraftChanged(next)
-                    onCommit(next)
-                    onDiscoverModels(next)
-                },
-            )
-        }
-        item {
-            BaseUrlField(
-                value = draft.endpoint,
-                placeholder = draft.protocol.defaultBaseUrl(),
-                onValueChange = { onDraftChanged(draft.copy(endpoint = it)) },
-                onCommit = { value ->
-                    val next = draft.copy(endpoint = value)
-                    onCommit(next)
-                    onDiscoverModels(next)
-                },
-                onFocusChanged = onTextInputFocusChanged,
-            )
-        }
-        item {
-            ModelPicker(
-                value = draft.model,
-                options = availableModels,
-                loading = loadingModels,
-                error = modelsError,
-                onOpen = { onDiscoverModels(draft) },
-                onValueChange = {
-                    val next = draft.copy(model = it)
-                    onDraftChanged(next)
-                    onCommit(next)
-                },
+            ConfigChoiceRow(
+                label = "翻译模型",
+                value = draft.model.ifBlank { "选择模型" },
+                subtitle = connectionLabel,
+                onClick = onChooseModel,
+                modifier = Modifier.testTag("translation-model-picker"),
             )
         }
         item {
             ReasoningLevelPicker(
                 value = draft.reasoningLevel,
-                onValueChange = {
-                    val next = draft.copy(reasoningLevel = it)
-                    onDraftChanged(next)
-                    onCommit(next)
-                },
+                onValueChange = { onChange(draft.copy(reasoningLevel = it)) },
             )
         }
         if (draft.protocol == TranslationProtocol.ChatCompletions && isOfficialOpenRouterEndpoint(draft.endpoint)) {
@@ -704,34 +662,15 @@ private fun TranslationPage(
                     providers = availableProviders,
                     loadingProviders = loadingProviders,
                     providersError = providersError,
-                    onOpenProviders = { onDiscoverProviders(draft) },
-                    onValueChange = {
-                        val next = draft.copy(openRouterRouting = it)
-                        onDraftChanged(next)
-                        onCommit(next)
-                    },
+                    onOpenProviders = onDiscoverProviders,
+                    onValueChange = { onChange(draft.copy(openRouterRouting = it)) },
                 )
             }
         }
         item {
             TargetLanguagePicker(
                 value = draft.targetLanguage,
-                onValueChange = {
-                    val next = draft.copy(targetLanguage = it)
-                    onDraftChanged(next)
-                    onCommit(next)
-                },
-            )
-        }
-        item {
-            ApiKeyField(
-                value = draft.secret,
-                hasSavedKey = hasSavedKey,
-                saveError = credentialSaveError,
-                saveCompletedRequestId = saveCompletedRequestId,
-                onValueChange = { onDraftChanged(draft.copy(secret = it)) },
-                onSave = onSaveCredential,
-                onFocusChanged = onTextInputFocusChanged,
+                onValueChange = { onChange(draft.copy(targetLanguage = it)) },
             )
         }
         item {
@@ -742,7 +681,7 @@ private fun TranslationPage(
                     state = connectionTest,
                     stale = stale,
                     enabled = !busy && isHttpsEndpoint(draft.endpoint) && draft.model.isNotBlank() &&
-                        (draft.credentialId != null || draft.secret.isNotBlank()) && routingReady,
+                        draft.credentialId != null && routingReady,
                     onClick = { onTest(fingerprint) },
                 )
             }
@@ -872,7 +811,7 @@ private fun AsrPage(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun BaseUrlField(
+internal fun BaseUrlField(
     value: String,
     placeholder: String,
     onValueChange: (String) -> Unit,
@@ -1059,7 +998,7 @@ private fun ApiKeyField(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ProtocolPicker(
+internal fun ProtocolPicker(
     value: TranslationProtocol,
     onValueChange: (TranslationProtocol) -> Unit,
 ) {
@@ -1228,298 +1167,6 @@ private fun BooleanChoicePicker(
                 )
             }
             Spacer(Modifier.navigationBarsPadding())
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
-@Composable
-internal fun ModelPicker(
-    value: String,
-    options: List<DiscoveredTranslationModel>,
-    loading: Boolean,
-    error: String?,
-    onOpen: () -> Unit,
-    onValueChange: (String) -> Unit,
-) {
-    var visible by remember { mutableStateOf(false) }
-    var query by rememberSaveable { mutableStateOf("") }
-    val focusManager = LocalFocusManager.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ConfigChoiceRow(
-        label = "模型",
-        value = value.ifBlank { "选择模型" },
-        onClick = {
-            onOpen()
-            query = ""
-            visible = true
-        },
-        modifier = Modifier.testTag("translation-model-picker"),
-    )
-    if (visible) {
-        val trimmedQuery = query.trim()
-        val matchingModels =
-            remember(options, trimmedQuery) {
-                if (trimmedQuery.isBlank()) {
-                    options
-                } else {
-                    options
-                        .filter { model -> model.matches(trimmedQuery) }
-                        .sortedWith(
-                            compareBy<DiscoveredTranslationModel> { it.matchRank(trimmedQuery) }
-                                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.displayName }
-                                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.requestId },
-                        )
-                }
-            }
-        val selectedModel =
-            remember(options, value) {
-                options.firstOrNull { it.requestId == value }
-                    ?: value.takeIf(String::isNotBlank)?.let { DiscoveredTranslationModel(it, it) }
-            }
-        val browseGroups =
-            remember(options, value) {
-                options
-                    .filterNot { it.requestId == value }
-                    .toBrowseGroups()
-            }
-        val canUseManualValue =
-            trimmedQuery.isNotBlank() && options.none { it.requestId == trimmedQuery }
-        ModalBottomSheet(
-            onDismissRequest = { visible = false },
-            containerColor = AppSurfaceRaised,
-            sheetState = sheetState,
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().fillMaxHeight(0.92f),
-            ) {
-                SheetTitle("模型")
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text("搜索名称或输入模型 ID") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 8.dp)
-                        .testTag("translation-model-search"),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
-                )
-                if (loading) {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = AppAccent,
-                    )
-                }
-                error?.let { message ->
-                    Text(
-                        message,
-                        color = AppError,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-                    )
-                }
-                if (canUseManualValue) {
-                    ManualModelRow(
-                        modelId = trimmedQuery,
-                        onClick = {
-                            onValueChange(trimmedQuery)
-                            visible = false
-                        },
-                    )
-                }
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .testTag("translation-model-list"),
-                ) {
-                    if (trimmedQuery.isBlank()) {
-                        selectedModel?.let { model ->
-                            item(key = "current-model") {
-                                ModelSectionHeader("当前使用")
-                            }
-                            item(key = "current-model:${model.requestId}") {
-                                ModelChoiceRow(
-                                    model = model,
-                                    selected = true,
-                                    onClick = { visible = false },
-                                )
-                            }
-                        }
-                        browseGroups.forEach { group ->
-                            group.label?.let { label ->
-                                stickyHeader(key = "model-group:$label") {
-                                    ModelSectionHeader(label)
-                                }
-                            }
-                            items(
-                                items = group.models,
-                                key = { model -> "model:${model.requestId}" },
-                            ) { model ->
-                                ModelChoiceRow(
-                                    model = model,
-                                    selected = false,
-                                    onClick = {
-                                        onValueChange(model.requestId)
-                                        visible = false
-                                    },
-                                )
-                            }
-                        }
-                    } else {
-                        items(
-                            items = matchingModels,
-                            key = { model -> "search-model:${model.requestId}" },
-                        ) { model ->
-                            ModelChoiceRow(
-                                model = model,
-                                selected = model.requestId == value,
-                                onClick = {
-                                    onValueChange(model.requestId)
-                                    visible = false
-                                },
-                            )
-                        }
-                    }
-                    if (!loading && matchingModels.isEmpty()) {
-                        item(key = "empty-model-results") {
-                            Text(
-                                if (trimmedQuery.isBlank()) {
-                                    "服务未返回模型目录，可以直接输入模型 ID"
-                                } else {
-                                    "没有匹配的目录结果"
-                                },
-                                color = AppSecondaryText,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp),
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.navigationBarsPadding())
-            }
-        }
-    }
-}
-
-private data class ModelBrowseGroup(
-    val label: String?,
-    val models: List<DiscoveredTranslationModel>,
-)
-
-private fun List<DiscoveredTranslationModel>.toBrowseGroups(): List<ModelBrowseGroup> {
-    val namedGroups =
-        filter { it.groupLabel != null }
-            .groupBy { requireNotNull(it.groupLabel) }
-            .entries
-            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.key })
-            .map { (label, models) ->
-                ModelBrowseGroup(
-                    label = label,
-                    models = models.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.displayName }),
-                )
-            }
-    val ungrouped = filter { it.groupLabel == null }
-    return if (ungrouped.isEmpty()) namedGroups else namedGroups + ModelBrowseGroup(null, ungrouped)
-}
-
-private fun DiscoveredTranslationModel.matches(query: String): Boolean =
-    displayName.contains(query, ignoreCase = true) ||
-        requestId.contains(query, ignoreCase = true) ||
-        groupLabel?.contains(query, ignoreCase = true) == true
-
-private fun DiscoveredTranslationModel.matchRank(query: String): Int =
-    when {
-        requestId.equals(query, ignoreCase = true) -> 0
-        displayName.equals(query, ignoreCase = true) -> 1
-        displayName.startsWith(query, ignoreCase = true) -> 2
-        requestId.startsWith(query, ignoreCase = true) -> 3
-        else -> 4
-    }
-
-@Composable
-private fun ModelSectionHeader(title: String) {
-    Text(
-        title,
-        color = AppSecondaryText,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.SemiBold,
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(AppSurfaceRaised)
-            .padding(horizontal = 20.dp, vertical = 10.dp),
-    )
-}
-
-@Composable
-private fun ModelChoiceRow(
-    model: DiscoveredTranslationModel,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 60.dp)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 9.dp)
-            .testTag("translation-model-${model.requestId}"),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                model.displayName,
-                color = AppPrimaryText,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (model.displayName != model.requestId) {
-                Text(
-                    model.requestId,
-                    color = AppMutedText,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        if (selected) {
-            Icon(
-                Icons.Outlined.Check,
-                contentDescription = "已选择",
-                tint = AppAccent,
-                modifier = Modifier.padding(start = 12.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ManualModelRow(
-    modelId: String,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 10.dp)
-            .testTag("translation-model-manual-action"),
-    ) {
-        Column {
-            Text(
-                "使用“$modelId”",
-                color = AppAccent,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                "作为模型 ID 原样保存",
-                color = AppMutedText,
-                fontSize = 12.sp,
-            )
         }
     }
 }
@@ -1721,6 +1368,7 @@ private fun ConfigChoiceRow(
     value: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
 ) {
     Column(
         modifier = modifier,
@@ -1737,14 +1385,23 @@ private fun ConfigChoiceRow(
                 .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(value, color = AppPrimaryText, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Column(
+                modifier = Modifier.weight(1f).padding(vertical = 10.dp, horizontal = 0.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(value, color = AppPrimaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (subtitle != null) {
+                    Text(subtitle, color = AppSecondaryText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Spacer(Modifier.width(12.dp))
             Text("›", color = AppSecondaryText, fontSize = 22.sp)
         }
     }
 }
 
 @Composable
-private fun ConfigFieldLabel(label: String) {
+internal fun ConfigFieldLabel(label: String) {
     Text(label, color = AppSecondaryText, fontSize = 12.sp)
 }
 
@@ -2030,7 +1687,6 @@ private fun TranslationPageDraft.translationFingerprint(): String =
         openRouterRouting.providerTag.orEmpty(),
         openRouterRouting.allowFallbacks.toString(),
         credentialId.orEmpty(),
-        secret,
         targetLanguage,
     )
 
@@ -2313,15 +1969,6 @@ private fun OpenRouterRoutingMode.routingLabel(): String =
         OpenRouterRoutingMode.Provider -> "指定提供商"
     }
 
-private fun TranslationProtocol.defaultEndpoint(): String =
-    when (this) {
-        TranslationProtocol.Responses -> "https://api.openai.com/v1/responses"
-        TranslationProtocol.AnthropicMessages -> "https://api.anthropic.com/v1/messages"
-        TranslationProtocol.ChatCompletions -> "https://api.openai.com/v1/chat/completions"
-        TranslationProtocol.GoogleGenerateContent ->
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    }
-
 private fun AsrProfile.displayLabel(): String =
     when (this) {
         AsrProfile.OpenRouterWhisperV1 -> "Whisper large-v3"
@@ -2333,7 +1980,7 @@ private fun AsrProfile.displayLabel(): String =
         AsrProfile.OpenAiWhisperV1 -> "Whisper-1"
     }
 
-private fun TranslationProtocol.defaultBaseUrl(): String =
+internal fun TranslationProtocol.defaultBaseUrl(): String =
     when (this) {
         TranslationProtocol.Responses,
         TranslationProtocol.ChatCompletions,
@@ -2342,7 +1989,7 @@ private fun TranslationProtocol.defaultBaseUrl(): String =
         TranslationProtocol.GoogleGenerateContent -> "https://generativelanguage.googleapis.com/v1beta"
     }
 
-private fun String.toBaseUrl(): String {
+internal fun String.toBaseUrl(): String {
     val value = trim().removeSuffix("/")
     return when {
         value.endsWith("/responses") -> value.removeSuffix("/responses")

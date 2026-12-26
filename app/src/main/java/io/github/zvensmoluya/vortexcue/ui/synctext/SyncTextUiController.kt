@@ -1,7 +1,5 @@
 package io.github.zvensmoluya.vortexcue.ui.synctext
 
-import io.github.zvensmoluya.vortexcue.core.model.TimedTextOrigin
-import io.github.zvensmoluya.vortexcue.core.model.TimedTextReadiness
 import io.github.zvensmoluya.vortexcue.data.ContentDetails
 import io.github.zvensmoluya.vortexcue.synctext.AsrProfile
 import io.github.zvensmoluya.vortexcue.synctext.AudioTrackInfo
@@ -26,6 +24,7 @@ import io.github.zvensmoluya.vortexcue.synctext.SyncTextDiagnosticEventType
 import io.github.zvensmoluya.vortexcue.synctext.SyncTextDiagnosticRecorder
 import io.github.zvensmoluya.vortexcue.synctext.SyncTextRepository
 import io.github.zvensmoluya.vortexcue.synctext.TextPresentationMode
+import io.github.zvensmoluya.vortexcue.synctext.TranslationConnection
 import io.github.zvensmoluya.vortexcue.synctext.TranslationOutputException
 import io.github.zvensmoluya.vortexcue.synctext.TranslationProtocol
 import io.github.zvensmoluya.vortexcue.synctext.TranslationReasoningLevel
@@ -42,6 +41,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -100,9 +100,20 @@ data class AsrProviderList(
     val error: String? = null,
 )
 
+data class TranslationConnectionChange(
+    val requestId: Long,
+    val credentialId: String?,
+    val previousId: String?,
+    val deleted: Boolean,
+    val error: String? = null,
+)
+
 data class SyncTextUiState(
     val config: SyncTextConfig? = null,
     val credentials: List<CredentialMetadata> = emptyList(),
+    val translationConnections: List<TranslationConnection> = emptyList(),
+    val connectionChange: TranslationConnectionChange? = null,
+    val modelCatalogCredentialId: String? = null,
     val tasks: List<GenerationTaskSummary> = emptyList(),
     val generationContent: ContentDetails? = null,
     val audioTracks: List<AudioTrackInfo> = emptyList(),
@@ -141,6 +152,26 @@ sealed interface SyncTextAction {
     data object ClearMessage : SyncTextAction
 
     data object ImportFailed : SyncTextAction
+
+    data class SaveTranslationConnection(
+        val credentialId: String?,
+        val name: String,
+        val protocol: TranslationProtocol,
+        val endpoint: String,
+        val secret: String?,
+    ) : SyncTextAction {
+        override fun toString() = "SaveTranslationConnection(protocol=$protocol)"
+    }
+
+    data class DeleteTranslationConnection(val credentialId: String) : SyncTextAction
+
+    data class RememberTranslationModel(
+        val credentialId: String,
+        val model: String,
+        val reasoningLevel: TranslationReasoningLevel,
+        val routing: OpenRouterRoutingPolicy,
+        val targetLanguage: String,
+    ) : SyncTextAction
 
     data class DiscoverTranslationModels(
         val protocol: TranslationProtocol,
@@ -217,6 +248,8 @@ sealed interface SyncTextAction {
 }
 
 private data class OverlayState(
+    val connectionChange: TranslationConnectionChange? = null,
+    val modelCatalogCredentialId: String? = null,
     val generationContent: ContentDetails? = null,
     val audioTracks: List<AudioTrackInfo> = emptyList(),
     val inspectingAudioTracks: Boolean = false,
@@ -296,14 +329,17 @@ class SyncTextUiController(
     val state: StateFlow<SyncTextUiState> =
         combine(
             repository.config,
-            repository.credentialMetadata,
+            combine(repository.credentialMetadata, repository.translationConnections, ::Pair),
             repository.tasks,
             overlay,
             asrProviderDiscovery.state,
-        ) { config, credentials, tasks, local, asrProviders ->
+        ) { config, (credentials, connections), tasks, local, asrProviders ->
             SyncTextUiState(
                 config = config,
                 credentials = credentials,
+                translationConnections = connections,
+                connectionChange = local.connectionChange,
+                modelCatalogCredentialId = local.modelCatalogCredentialId,
                 tasks = tasks,
                 generationContent = local.generationContent,
                 audioTracks = local.audioTracks,
@@ -388,6 +424,20 @@ class SyncTextUiController(
                     configurationFingerprint = action.configurationFingerprint,
                 )
             is SyncTextAction.SaveCredential -> saveCredential(action)
+            is SyncTextAction.SaveTranslationConnection -> changeConnection(action.credentialId, deleted = false) {
+                repository.saveTranslationConnection(
+                    action.credentialId, action.name, action.protocol, action.endpoint, action.secret,
+                )
+            }
+            is SyncTextAction.DeleteTranslationConnection -> changeConnection(action.credentialId, deleted = true) {
+                repository.deleteTranslationConnection(action.credentialId)
+                null
+            }
+            is SyncTextAction.RememberTranslationModel -> saveConfiguration {
+                repository.rememberTranslationModel(
+                    action.credentialId, action.model, action.reasoningLevel, action.routing, action.targetLanguage,
+                )
+            }
             is SyncTextAction.DeleteCredential -> runAction {
                 repository.deleteCredential(action.credentialId)
                 "密钥已删除"
@@ -518,6 +568,36 @@ class SyncTextUiController(
         }
     }
 
+    private fun changeConnection(previousId: String?, deleted: Boolean, change: suspend () -> String?) {
+        val requestId = ++credentialSaveRequestId
+        saveConfiguration(onFailure = { error ->
+            val hint = when {
+                deleted -> "无法删除连接，请重试"
+                error is IllegalArgumentException -> "请检查服务地址和 API Key"
+                else -> "无法保存连接，请重试"
+            }
+            overlay.update {
+                it.copy(connectionChange = TranslationConnectionChange(requestId, null, previousId, deleted, hint))
+            }
+        }) {
+            val savedId = change()
+            val result = TranslationConnectionChange(requestId, savedId, previousId, deleted)
+            modelDiscoveryJob?.cancel()
+            modelDiscoveryToken++
+            modelDiscoveryCacheKey = null
+            modelDiscoveryInFlightKey = null
+            overlay.update {
+                it.copy(
+                    connectionChange = result,
+                    modelCatalogCredentialId = null,
+                    availableTranslationModels = emptyList(),
+                    loadingTranslationModels = false,
+                    translationModelsError = null,
+                )
+            }
+        }
+    }
+
     private fun discoverTranslationModels(
         protocol: TranslationProtocol,
         endpoint: String,
@@ -526,10 +606,12 @@ class SyncTextUiController(
     ) {
         if (endpoint.isBlank() || credentialId.isNullOrBlank() && apiKey.isNullOrBlank()) {
             modelDiscoveryJob?.cancel()
+            modelDiscoveryToken++
             modelDiscoveryCacheKey = null
             modelDiscoveryInFlightKey = null
             overlay.update {
                 it.copy(
+                    modelCatalogCredentialId = null,
                     availableTranslationModels = emptyList(),
                     loadingTranslationModels = false,
                     translationModelsError = null,
@@ -550,10 +632,12 @@ class SyncTextUiController(
         if (discoveryKey == modelDiscoveryInFlightKey) return
 
         modelDiscoveryJob?.cancel()
+        modelDiscoveryCacheKey = null
         modelDiscoveryInFlightKey = discoveryKey
         val token = ++modelDiscoveryToken
         overlay.update {
             it.copy(
+                modelCatalogCredentialId = credentialId,
                 availableTranslationModels = emptyList(),
                 loadingTranslationModels = true,
                 translationModelsError = null,
@@ -661,6 +745,7 @@ class SyncTextUiController(
             runCatching {
                 repository.discoverOpenRouterProviders(endpoint, model, credentialId, apiKey)
             }.onSuccess { providers ->
+                if (!isActive) return@onSuccess
                 overlay.update {
                     it.copy(
                         availableOpenRouterProviders = providers,
@@ -974,6 +1059,19 @@ class SyncTextUiController(
     }
 
     private fun saveConfig(action: SyncTextAction.SaveConfig) {
+        saveConfiguration {
+            repository.saveConfigWithSecrets(
+                action.draft.toConfig(action.configId),
+                asrSecret = action.draft.asrSecret,
+                translationSecret = action.draft.translationSecret,
+            )
+        }
+    }
+
+    private fun saveConfiguration(
+        onFailure: ((Throwable) -> Unit)? = null,
+        save: suspend () -> Unit,
+    ) {
         diagnostics.recordAsync(
             SyncTextDiagnosticEventType.UiAction,
             stage = "Configuration",
@@ -983,13 +1081,7 @@ class SyncTextUiController(
         overlay.update { it.copy(configSaving = true, configError = null, message = null) }
         scope.launch {
             try {
-                configSaveMutex.withLock {
-                    repository.saveConfigWithSecrets(
-                        action.draft.toConfig(action.configId),
-                        asrSecret = action.draft.asrSecret,
-                        translationSecret = action.draft.translationSecret,
-                    )
-                }
+                configSaveMutex.withLock { save() }
                 diagnostics.record(
                     SyncTextDiagnosticEventType.UiAction,
                     stage = "Configuration",
@@ -1004,9 +1096,8 @@ class SyncTextUiController(
                     outcome = "SaveFailed",
                     reason = error::class.simpleName,
                 )
-                overlay.update {
-                    it.copy(configError = "配置未保存，请检查必填项")
-                }
+                if (onFailure != null) onFailure(error)
+                else overlay.update { it.copy(configError = "配置未保存，请检查必填项") }
             } finally {
                 val remaining =
                     synchronized(configSaveCounterLock) {

@@ -17,9 +17,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
-import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -28,7 +26,6 @@ import androidx.compose.runtime.setValue
 import io.github.zvensmoluya.vortexcue.synctext.AsrProfile
 import io.github.zvensmoluya.vortexcue.synctext.CredentialMetadata
 import io.github.zvensmoluya.vortexcue.synctext.CredentialPurpose
-import io.github.zvensmoluya.vortexcue.synctext.DiscoveredTranslationModel
 import io.github.zvensmoluya.vortexcue.synctext.GenerationErrorCategory
 import io.github.zvensmoluya.vortexcue.synctext.OpenRouterProviderOption
 import io.github.zvensmoluya.vortexcue.synctext.OpenRouterRoutingMode
@@ -71,7 +68,9 @@ class SyncTextConfigPagerComposeTest {
         compose.onNodeWithTag("sync-text-translation-page").assertIsDisplayed()
         compose.onNodeWithTag("sync-text-config-tab-0").assertIsSelected()
         compose.onNodeWithText("翻译服务").assertDoesNotExist()
-        compose.onNodeWithText("服务协议").assertIsDisplayed()
+        compose.onNodeWithText("服务协议").assertDoesNotExist()
+        compose.onNodeWithTag("translation-model-picker").assertIsDisplayed()
+        compose.onNodeWithText("选择模型").assertIsDisplayed()
         compose.onAllNodesWithText("语音识别").onFirst().performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("sync-text-asr-page").assertIsDisplayed()
@@ -269,18 +268,18 @@ class SyncTextConfigPagerComposeTest {
             }
         }
 
-        compose.onAllNodesWithTag("sync-text-base-url-field").onFirst().performClick()
-        compose.waitForIdle()
-        compose.onNodeWithTag("sync-text-translation-page").performTouchInput { swipeLeft() }
-        compose.waitForIdle()
-
-        compose.onNodeWithTag("sync-text-translation-page").assertIsDisplayed()
-        compose.onNodeWithTag("sync-text-config-tab-0").assertIsSelected()
-
         compose.onNodeWithTag("sync-text-config-tab-1").performClick()
         compose.waitForIdle()
+        compose.onAllNodesWithTag("sync-text-base-url-field").onFirst().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("sync-text-asr-page").performTouchInput { swipeRight() }
+        compose.waitForIdle()
+
         compose.onNodeWithTag("sync-text-asr-page").assertIsDisplayed()
         compose.onNodeWithTag("sync-text-config-tab-1").assertIsSelected()
+        compose.onNodeWithTag("sync-text-config-tab-0").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("sync-text-translation-page").assertIsDisplayed()
     }
 
     @Test
@@ -300,45 +299,6 @@ class SyncTextConfigPagerComposeTest {
         compose.onNodeWithTag("translation-reasoning-medium").performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("translation-reasoning-medium").assertIsSelected()
-    }
-
-    @Test
-    fun modelPickerSearchesLargeCatalogAndPreservesManualRequestIds() {
-        val models =
-            (0 until 300).map { index ->
-                val author = if (index < 150) "Alpha" else "Zulu"
-                DiscoveredTranslationModel(
-                    requestId = "${author.lowercase()}/model-$index",
-                    displayName = "Model $index",
-                    groupLabel = author,
-                )
-            }
-        var selected by mutableStateOf(models.first().requestId)
-        compose.setContent {
-            VortexCueTheme {
-                ModelPicker(
-                    value = selected,
-                    options = models,
-                    loading = false,
-                    error = null,
-                    onOpen = {},
-                    onValueChange = { selected = it },
-                )
-            }
-        }
-
-        compose.onNodeWithText(models.first().requestId).performClick()
-        compose.waitForIdle()
-        compose.onNodeWithTag("translation-model-search").performTextInput("model-299")
-        compose.waitForIdle()
-        compose.onNodeWithTag("translation-model-zulu/model-299").assertIsDisplayed().performClick()
-        compose.runOnIdle { assertEquals("zulu/model-299", selected) }
-
-        compose.onNodeWithText("zulu/model-299").performClick()
-        compose.waitForIdle()
-        compose.onNodeWithTag("translation-model-search").performTextInput("gemini-3.7-flash")
-        compose.onNodeWithTag("translation-model-manual-action").assertIsDisplayed().performClick()
-        compose.runOnIdle { assertEquals("gemini-3.7-flash", selected) }
     }
 
     @Test
