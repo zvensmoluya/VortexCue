@@ -146,6 +146,7 @@ Endpoint 可以使用界面模板或自定义 HTTPS 地址。Model 只允许手�
 - 请求与响应使用 kotlinx.serialization 的结构化 JSON API；响应体上限 8 MiB；
 - 翻译默认使用各协议的 SSE 流式响应，通过全局 `streamResponses` 开关兼容不支持流式的自定义 Endpoint。reasoning 只表示模型仍在处理，只有正文输出中实际出现的预期请求编号（旧协议为 cue ID）才计入 `N/M`。运行状态独立保存在 Room，切屏和进程恢复后继续显示。真实 reasoning 与 output delta 累计任务级、单调且持久化的近似 `≈ tokens` 活动量，重试时不归零。该值只表示流仍有输出。计费以提供商报告为准，完成进度以已提交批次为准。流式正文仍须收齐并校验后才能提交。
 - Chat Completions / Responses / Anthropic 分别解析各自 SSE 事件；Google 使用 `streamGenerateContent`。WebSocket 不作为 V1 普通批次翻译传输协议；
+- Responses 的普通 JSON 与流式 `response.completed` 共用正文提取规则。优先使用非空白的顶层 `output_text`，否则按顺序取 `assistant` 消息中的 `output_text` 文本块。兼容省略类型或角色的返回，过滤思考、工具调用和非助手消息。空白结束事件不覆盖已收到的译文，结构化拒译仍单独识别。
 - 流式请求分别限制首次有效输出等待时间和相邻有效 delta 的空闲时间；收到有效 delta 后不得继续套用固定 120 秒总时长限制。非流式兼容路径仍使用有限的整体请求超时；
 - OpenRouter ASR 的 base64 由流式 `RequestBody` 写出，不构造完整 base64 字符串；
 - 只显示上游真实返回的 usage / cost，不根据模型名估造价格。

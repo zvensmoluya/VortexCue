@@ -70,9 +70,79 @@ class TranslationProtocolAdaptersTest {
     }
 
     @Test
+    fun `responses low reasoning connection probe accepts only message output on the first request`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val answer = """[1] 晚安。\n[2] 明天见。"""
+            val reasoning = """{"type":"reasoning","content":[{"type":"reasoning_text","text":"working"}]}"""
+            val message = """{"type":"message","role":"assistant","content":[{"type":"output_text","text":"$answer"}]}"""
+            val stream =
+                """
+                data: {"type":"response.reasoning_text.delta","delta":"working"}
+
+                data: {"type":"response.output_text.delta","delta":"$answer"}
+
+                data: {"type":"response.output_text.done","text":"$answer"}
+
+                data: {"type":"response.completed","response":{"output":[$reasoning,$message]}}
+
+                """.trimIndent()
+            // Also serve a possible format retry so a regression fails validation rather than timing out.
+            repeat(2) { server.enqueue(MockResponse(headers = headersOf("Content-Type", "text/event-stream"), body = stream)) }
+            val adapter = ResponsesTranslationAdapter(BoundedHttpExecutor(testClient()))
+            val tester =
+                SyncTextConnectionTester(
+                    translation = TranslationNetworkGateway(TranslationAdapterRegistry(listOf(adapter))),
+                    asr = AsrEngineRouter(emptyMap()),
+                    policies = TranslationPolicyRegistry.forTesting(::loadLivePromptAsset),
+                    createAsrProbeFile = { error("Unexpected ASR probe") },
+                )
+
+            tester.testTranslation(
+                protocol = TranslationProtocol.Responses,
+                endpoint = server.url("/").toString(),
+                model = "deepseek-v4-pro",
+                apiKey = "test-key",
+                targetLanguage = "zh-CN",
+                reasoningLevel = TranslationReasoningLevel.Low,
+            )
+
+            assertEquals(1, server.requestCount)
+            val body = Json.parseToJsonElement(requireNotNull(server.takeRequest().body).utf8()).jsonObject
+            assertEquals("low", body["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun `responses JSON and fallback keep answer text separate from reasoning`() = runBlocking {
+        val mixed =
+            """
+            {"output_text":" ", "output":[
+                {"type":"reasoning","content":[{"text":"working"}]},
+                {"type":"message","role":"user","content":[{"type":"output_text","text":"echo"}]},
+                {"type":"tool_call","content":[{"type":"output_text","text":"tool"}]},
+                {"type":"message","content":[{"type":"reasoning_text","text":"draft"},{"type":"output_text","text":"[1] one"}]},
+                {"content":[{"text":"[2] two"}]}
+            ]}
+            """.trimIndent()
+        val reasoningOnly = """{"output":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"working"}]}]}"""
+        MockWebServer().use { server ->
+            server.start()
+            val adapter = ResponsesTranslationAdapter(BoundedHttpExecutor(testClient()))
+            val req = request(server.url("/").toString())
+            for ((json, expected) in listOf(mixed to "[1] one\n[2] two", reasoningOnly to "")) {
+                repeat(2) { server.enqueue(MockResponse(body = json)) }
+                assertEquals(expected, adapter.translate(req).text)
+                assertEquals(expected, adapter.translateStreaming(req).text)
+            }
+        }
+    }
+
+    @Test
     fun `responses preserves structured refusals in JSON and either stream event shape`() = runBlocking {
-        val refusal =
-            """{"output":[{"type":"message","content":[{"type":"refusal","refusal":"Declined"}]}],"usage":{"total_tokens":12}}"""
+        val reasoning = """{"type":"reasoning","content":[{"type":"reasoning_text","text":"working"}]}"""
+        val message = """{"type":"message","content":[{"type":"refusal","refusal":"Declined"}]}"""
+        val refusal = """{"output":[$reasoning,$message],"usage":{"total_tokens":12}}"""
         MockWebServer().use { server ->
             server.start()
             val adapter = ResponsesTranslationAdapter(BoundedHttpExecutor(testClient()))
@@ -338,7 +408,9 @@ class TranslationProtocolAdaptersTest {
 
                         data: {"type":"response.output_text.delta","delta":"[cue-1] one"}
 
-                        data: {"type":"response.completed","response":{"usage":{"output_tokens":3}}}
+                        data: {"type":"response.output_text.done","text":" "}
+
+                        data: {"type":"response.completed","response":{"output":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"working"}]}],"usage":{"output_tokens":3}}}
 
                         """.trimIndent(),
                 ),

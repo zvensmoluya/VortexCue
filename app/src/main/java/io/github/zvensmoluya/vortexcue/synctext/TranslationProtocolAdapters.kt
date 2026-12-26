@@ -890,12 +890,22 @@ class ResponsesTranslationAdapter(
         }
 
     override fun extractText(root: JsonObject): String {
-        root.string("output_text")?.let { return it }
+        root.string("output_text")?.takeIf(String::isNotBlank)?.let { return it }
+        // Reasoning and tool items can also carry content[].text. Some compatible
+        // endpoints omit the tags, so check both levels when tags are present.
         return root.array("output")
-            .flatMap { (it as? JsonObject)?.array("content").orEmpty() }
-            .mapNotNull { (it as? JsonObject)?.string("text") }
+            .asSequence()
+            .filterIsInstance<JsonObject>()
+            .filter { it.matchesIfPresent("type", "message") && it.matchesIfPresent("role", "assistant") }
+            .flatMap { it.array("content") }
+            .filterIsInstance<JsonObject>()
+            .filter { it.matchesIfPresent("type", "output_text") }
+            .mapNotNull { it.string("text") }
             .joinToString("\n")
     }
+
+    private fun JsonObject.matchesIfPresent(name: String, expected: String): Boolean =
+        name !in this || string(name) == expected
 
     override fun isRefusal(root: JsonObject): Boolean =
         root.array("output").any { item ->
@@ -912,9 +922,9 @@ class ResponsesTranslationAdapter(
         val completedText =
             when (type) {
                 "response.output_text.done" -> root.string("text")
-                "response.completed" -> extractText(root.objectValue("response")).takeIf(String::isNotEmpty)
+                "response.completed" -> extractText(root.objectValue("response"))
                 else -> null
-            }
+            }?.takeIf(String::isNotBlank)
         val reasoning =
             if (type?.contains("reasoning") == true && type.endsWith(".delta")) {
                 root.string("delta").orEmpty()
