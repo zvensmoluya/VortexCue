@@ -9,32 +9,36 @@ class SubtitleTimeline(cues: List<SubtitleCue>) {
         if (this.cues.isNotEmpty()) buildMaxEndTree(node = 1, left = 0, right = this.cues.lastIndex)
     }
 
-    fun resolve(positionMs: Long): SubtitleCue? {
-        if (positionMs < 0 || cues.isEmpty()) return null
+    fun resolve(positionMs: Long): SubtitleCue? = cues.getOrNull(activeIndex(positionMs))
 
+    /** The last active cue in timeline order, or -1 during gaps. */
+    fun activeIndex(positionMs: Long): Int {
+        val latestStartedIndex = nextIndex(positionMs) - 1
+        if (latestStartedIndex < 0) return -1
+
+        return findRightmostActiveCue(
+            node = 1,
+            left = 0,
+            right = cues.lastIndex,
+            queryRight = latestStartedIndex,
+            positionMs = positionMs,
+        )
+    }
+
+    /** The first cue starting strictly after [positionMs], or the size of [cues]. */
+    fun nextIndex(positionMs: Long): Int {
         var low = 0
         var high = cues.lastIndex
-        var latestStartedIndex = -1
 
         while (low <= high) {
             val middle = (low + high).ushr(1)
             if (cues[middle].startMs <= positionMs) {
-                latestStartedIndex = middle
                 low = middle + 1
             } else {
                 high = middle - 1
             }
         }
-
-        val activeIndex =
-            findRightmostActiveCue(
-                node = 1,
-                left = 0,
-                right = cues.lastIndex,
-                queryRight = latestStartedIndex,
-                positionMs = positionMs,
-            )
-        return activeIndex.takeIf { it >= 0 }?.let(cues::get)
+        return low
     }
 
     private fun buildMaxEndTree(node: Int, left: Int, right: Int): Long {
