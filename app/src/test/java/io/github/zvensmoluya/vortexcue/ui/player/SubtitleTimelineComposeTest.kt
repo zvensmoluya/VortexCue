@@ -109,6 +109,20 @@ class SubtitleTimelineComposeTest {
     }
 
     @Test
+    fun tapInTheSameInputBurstAsAFastReleaseOnlyStopsTheList() {
+        show()
+        stage.performTouchInput {
+            swipe(center, center.copy(y = height * .20f), durationMillis = 120)
+            advanceEventTime(32)
+            click(center)
+        }
+        follow.assertIsDisplayed()
+        assertEquals(emptyList<Long>(), seeks)
+        stage.performTouchInput { click(center) }
+        assertEquals(1, seeks.size)
+    }
+
+    @Test
     fun followButtonAlsoStopsAFlingWithoutRequiringTwoTaps() {
         show()
         compose.mainClock.autoAdvance = false

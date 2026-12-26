@@ -82,23 +82,33 @@ internal fun ActiveSession.subtitleTracks(embeddedSecondary: Boolean): SubtitleT
 
 private const val FollowDelayMs = 8_000L
 private const val CountdownMs = 2_000
+private const val FlingHandoffMs = 150L
 
 private fun Modifier.observeSubtitlePress(
     list: LazyListState,
     isBrowsing: () -> Boolean,
     onPressed: (Boolean) -> Unit,
 ): Modifier = pointerInput(list) {
+    var stopTapUntil = 0L
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        val stoppingFling = isBrowsing() && list.isScrollInProgress
+        // The next down may arrive before the fling coroutine starts, especially on a busy UI thread.
+        val stoppingFling = down.uptimeMillis < stopTapUntil || (isBrowsing() && list.isScrollInProgress)
+        stopTapUntil = 0L
         onPressed(true)
         try {
             do {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 for (change in event.changes) {
-                    // Cancel a row click on release, without taking the drag away from LazyColumn.
-                    val held = change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis
-                    if (!change.pressed && (stoppingFling || held) && !list.isScrollInProgress) change.consume()
+                    if (change.id != down.id || change.pressed) continue
+                    val elapsed = change.uptimeMillis - down.uptimeMillis
+                    val travel = abs(change.position.y - down.position.y)
+                    if (travel > viewConfiguration.touchSlop) {
+                        // Reserve only the first immediate tap after a fast swipe (at least 1 dp/ms).
+                        if (travel >= elapsed * 1.dp.toPx()) stopTapUntil = change.uptimeMillis + FlingHandoffMs
+                    } else if (stoppingFling || elapsed >= viewConfiguration.longPressTimeoutMillis) {
+                        change.consume()
+                    }
                 }
             } while (event.changes.any { it.pressed })
         } finally {
