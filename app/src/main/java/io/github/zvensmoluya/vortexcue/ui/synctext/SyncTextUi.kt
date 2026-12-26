@@ -1902,11 +1902,11 @@ internal fun ConnectionStatusRow(
                 state.running -> "正在测试…"
                 stale -> "需要测试"
                 state.success == true -> "服务可用"
-                failure -> "连接失败"
+                failure -> state.failureHint ?: "连接失败"
                 else -> "未测试"
             },
             color = if (failure) AppError else AppPrimaryText,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f).padding(end = 12.dp),
         )
         Box(
             modifier = Modifier

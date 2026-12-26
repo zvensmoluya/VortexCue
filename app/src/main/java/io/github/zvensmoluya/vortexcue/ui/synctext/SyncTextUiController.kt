@@ -26,8 +26,10 @@ import io.github.zvensmoluya.vortexcue.synctext.SyncTextDiagnosticEventType
 import io.github.zvensmoluya.vortexcue.synctext.SyncTextDiagnosticRecorder
 import io.github.zvensmoluya.vortexcue.synctext.SyncTextRepository
 import io.github.zvensmoluya.vortexcue.synctext.TextPresentationMode
+import io.github.zvensmoluya.vortexcue.synctext.TranslationOutputException
 import io.github.zvensmoluya.vortexcue.synctext.TranslationProtocol
 import io.github.zvensmoluya.vortexcue.synctext.TranslationReasoningLevel
+import io.github.zvensmoluya.vortexcue.synctext.TranslationValidationIssueCode
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 import kotlin.time.TimeSource
@@ -67,7 +69,7 @@ data class SyncTextConfigDraft(
 data class ConnectionTestUiState(
     val running: Boolean = false,
     val success: Boolean? = null,
-    val message: String? = null,
+    val failureHint: String? = null,
     val testedFingerprint: String? = null,
     val failureCategory: GenerationErrorCategory? = null,
     val failureStatus: Int? = null,
@@ -615,7 +617,6 @@ class SyncTextUiController(
                         translationConnectionTest =
                             ConnectionTestUiState(
                                 success = true,
-                                message = "连接成功",
                                 testedFingerprint = configurationFingerprint,
                             ),
                     )
@@ -705,7 +706,6 @@ class SyncTextUiController(
                         asrConnectionTest =
                             ConnectionTestUiState(
                                 success = true,
-                                message = "连接成功",
                                 testedFingerprint = configurationFingerprint,
                             ),
                     )
@@ -1050,10 +1050,16 @@ private fun modelCredentialFingerprint(
     return "inline:${digest.joinToString("") { "%02x".format(it.toInt() and 0xff) }}"
 }
 
-private fun Throwable.toConnectionTestUiState(fingerprint: String): ConnectionTestUiState {
+internal fun Throwable.toConnectionTestUiState(fingerprint: String): ConnectionTestUiState {
     val category =
         when (this) {
             is TranslationProtocolException -> category
+            is TranslationOutputException ->
+                if (issues.any { it.code == TranslationValidationIssueCode.Refusal }) {
+                    GenerationErrorCategory.TranslationRefused
+                } else {
+                    GenerationErrorCategory.InvalidResponse
+                }
             is AsrException -> category
             is CredentialUnavailableException -> GenerationErrorCategory.Authentication
             else -> null
@@ -1064,9 +1070,23 @@ private fun Throwable.toConnectionTestUiState(fingerprint: String): ConnectionTe
             is AsrException -> httpStatus
             else -> null
         }
+    // Provider errors can echo request data. Only pass fixed hints to the settings screen.
+    val hint =
+        when (category) {
+            GenerationErrorCategory.TranslationRefused -> "模型拒绝翻译"
+            GenerationErrorCategory.InvalidResponse ->
+                if (this is TranslationOutputException) "译文格式不符合要求" else "无法解析服务响应"
+            GenerationErrorCategory.Authentication -> "请检查 API Key 和访问权限"
+            GenerationErrorCategory.ModelOrProtocol -> "请检查服务地址、模型或协议"
+            GenerationErrorCategory.RateLimited -> "请求过于频繁，请稍后重试"
+            GenerationErrorCategory.TemporaryNetwork ->
+                if (status != null) "服务暂时不可用" else "网络连接异常，请稍后重试"
+            GenerationErrorCategory.Timeline -> "未获得有效的识别时间轴"
+            else -> "连接失败"
+        }
     return ConnectionTestUiState(
         success = false,
-        message = message?.takeIf(String::isNotBlank) ?: "连接失败",
+        failureHint = hint,
         testedFingerprint = fingerprint,
         failureCategory = category,
         failureStatus = status,

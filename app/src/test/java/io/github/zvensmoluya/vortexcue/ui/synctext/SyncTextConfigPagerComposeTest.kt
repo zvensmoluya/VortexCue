@@ -29,13 +29,18 @@ import io.github.zvensmoluya.vortexcue.synctext.AsrProfile
 import io.github.zvensmoluya.vortexcue.synctext.CredentialMetadata
 import io.github.zvensmoluya.vortexcue.synctext.CredentialPurpose
 import io.github.zvensmoluya.vortexcue.synctext.DiscoveredTranslationModel
+import io.github.zvensmoluya.vortexcue.synctext.GenerationErrorCategory
 import io.github.zvensmoluya.vortexcue.synctext.OpenRouterProviderOption
 import io.github.zvensmoluya.vortexcue.synctext.OpenRouterRoutingMode
 import io.github.zvensmoluya.vortexcue.synctext.OpenRouterRoutingPolicy
 import io.github.zvensmoluya.vortexcue.synctext.SyncTextConfig
 import io.github.zvensmoluya.vortexcue.synctext.TextPresentationMode
+import io.github.zvensmoluya.vortexcue.synctext.TranslationOutputException
 import io.github.zvensmoluya.vortexcue.synctext.TranslationProtocol
+import io.github.zvensmoluya.vortexcue.synctext.TranslationProtocolException
 import io.github.zvensmoluya.vortexcue.synctext.TranslationReasoningLevel
+import io.github.zvensmoluya.vortexcue.synctext.TranslationValidationIssue
+import io.github.zvensmoluya.vortexcue.synctext.TranslationValidationIssueCode
 import io.github.zvensmoluya.vortexcue.ui.theme.VortexCueTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -367,16 +372,47 @@ class SyncTextConfigPagerComposeTest {
         compose.onNodeWithTag("connection-test-action").assertIsNotEnabled()
 
         compose.runOnIdle {
-            connectionState =
-                ConnectionTestUiState(
-                    success = false,
-                    message = "无法连接",
-                    testedFingerprint = "current",
-                )
+            connectionState = IllegalStateException("private detail").toConnectionTestUiState("current")
         }
         compose.onNodeWithText("连接失败").assertIsDisplayed()
+        compose.onNodeWithText("private detail").assertDoesNotExist()
         compose.onNodeWithText("重试").assertIsDisplayed()
         compose.onNodeWithTag("connection-test-action").assertIsEnabled()
+    }
+
+    @Test
+    fun connectionTestDistinguishesInvalidTranslationFromProtocolAndNetworkFailures() {
+        fun validationError(code: TranslationValidationIssueCode) =
+            TranslationOutputException(listOf(TranslationValidationIssue(code))).toConnectionTestUiState("current")
+
+        fun requestError(category: GenerationErrorCategory, status: Int?) =
+            TranslationProtocolException(
+                category = category,
+                retryable = false,
+                capacityExceeded = false,
+                httpStatus = status,
+                message = "private detail",
+            ).toConnectionTestUiState("current")
+
+        var state by mutableStateOf(validationError(TranslationValidationIssueCode.BadLineFormat))
+        var stale by mutableStateOf(false)
+        compose.setContent {
+            VortexCueTheme {
+                ConnectionStatusRow(state = state, stale = stale, enabled = true, onClick = {})
+            }
+        }
+        compose.onNodeWithText("译文格式不符合要求").assertIsDisplayed()
+        compose.onNodeWithText("连接失败").assertDoesNotExist()
+        compose.runOnIdle { state = validationError(TranslationValidationIssueCode.Refusal) }
+        compose.onNodeWithText("模型拒绝翻译").assertIsDisplayed()
+        compose.runOnIdle { state = requestError(GenerationErrorCategory.ModelOrProtocol, 400) }
+        compose.onNodeWithText("请检查服务地址、模型或协议").assertIsDisplayed()
+        compose.onNodeWithText("private detail", substring = true).assertDoesNotExist()
+        compose.runOnIdle { state = requestError(GenerationErrorCategory.TemporaryNetwork, null) }
+        compose.onNodeWithText("网络连接异常，请稍后重试").assertIsDisplayed()
+        compose.runOnIdle { stale = true }
+        compose.onNodeWithText("需要测试").assertIsDisplayed()
+        compose.onNodeWithText("网络连接异常，请稍后重试").assertDoesNotExist()
     }
 
     @Test
@@ -399,7 +435,6 @@ class SyncTextConfigPagerComposeTest {
             connectionState =
                 ConnectionTestUiState(
                     success = true,
-                    message = "连接成功",
                     testedFingerprint = "current",
                 )
         }

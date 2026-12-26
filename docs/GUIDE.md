@@ -85,6 +85,8 @@ Android 11+ 首次使用时引导用户在系统特殊权限页一次开启“�
 
 配置页只有一套完整的 `SyncTextConfig`，顶部切换“翻译模型配置”和“语音识别”。不向用户展示 Scheme、Attempt、Task Queue、Token、Hash 或技术结果详情。内部仍使用稳定配置 ID 关联后台审计与 attempt snapshot。
 
+连接测试失败时，在测试按钮旁显示简短原因，区分译文格式错误、模型拒译、认证、服务配置和网络等问题。只显示预设提示，不展示上游返回的错误原文。修改配置后，旧提示由“需要测试”替代。
+
 翻译配置提供协议选择、可编辑的 Base URL、自动发现的模型选择、思考强度、API Key、目标语言和展示模式。思考强度使用可拖动并吸附的四档选择器“关 / 低 / 中 / 高”，默认关闭；产品不暴露 `xhigh`、`max` 或 token budget，协议适配器把统一档位翻译为各提供商参数。官方示例只展示服务根地址或 `/v1` 地址；用户不需要填写 `/responses`、`/chat/completions` 或其他资源路径，应用根据协议在内部补全。Base URL 或协议变化后静默尝试拉取可用模型，不提供刷新按钮；服务不提供模型目录时仍允许直接填写模型。模型列表保持轻量，不展示价格或账户信息。使用 Chat Completions 协议与 OpenRouter 官方地址时，模型下方按需显示紧凑的路由配置：自动选择、省钱优先、速度优先或指定提供商；指定提供商后才动态读取该模型的端点并显示回退选择，不增加独立的 OpenRouter 页面。用户可以发送一个低额度测试请求，确认所选协议、地址、模型、思考强度、路由和 Key 真正可用。每次生成 attempt 固化提交时的思考强度与 OpenRouter 路由，后续配置变化不影响正在执行的任务。翻译适配器必须显式发送所选思考配置并限制单次输出预算，不能把长时间思考伪装成网络等待。Key 由 Android Keystore 加密保存，Endpoint 必须经过 HTTPS 与主机校验。
 
 ASR 配置先选服务，再选模型。OpenRouter 默认使用 Whisper large-v3，实验模型包括 Qwen3 ASR 1.7B、MAI-Transcribe 2.5、Voxtral Mini 3.1、Voxtral Small 3.1 和 Scribe v3。Grok STT 的历史配置回退到 Whisper large-v3。OpenAI 官方服务只开放 Whisper-1，固定使用官方 `/v1/audio/transcriptions` multipart 上传协议。只能返回纯文本、缺少可用时间轴的模型暂不提供。
