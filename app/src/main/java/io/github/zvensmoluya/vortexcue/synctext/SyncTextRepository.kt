@@ -39,11 +39,13 @@ import java.net.URI
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.withContext
 
 interface SyncTextScheduler {
     fun schedule()
@@ -80,6 +82,10 @@ class SyncTextRepository(
 ) {
     private val dao = database.syncTextDao()
     private val contentDao = database.contentDao()
+    private val connections = TranslationConnections(database, nowMs)
+
+    val translationConnections: StateFlow<List<TranslationConnection>> =
+        connections.observe().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     val schemes: StateFlow<List<SyncTextScheme>> =
         dao.observeSchemes()
@@ -148,6 +154,66 @@ class SyncTextRepository(
     suspend fun loadConfig(): SyncTextConfig? =
         (dao.defaultScheme() ?: dao.schemes().firstOrNull())?.toDomain()?.toConfig()
 
+    suspend fun saveTranslationConnection(
+        credentialId: String?,
+        name: String,
+        protocol: TranslationProtocol,
+        endpoint: String,
+        secret: String?,
+    ): String {
+        val address = normalizeTranslationEndpoint(endpoint)
+        val key = secret?.takeIf(String::isNotBlank)?.let(::validatedApiKey)
+        if (key == null) connections.requireOrigin(requireNotNull(credentialId) { "请输入 API Key" }, address)
+
+        // A replacement secret gets a new ID so queued attempts and shared ASR keep their own key.
+        val id = if (key == null) requireNotNull(credentialId) else newId()
+        updateTranslationCredentials(credentialId, id) {
+            if (key != null) {
+                check(dao.credential(id) == null)
+                saveCredential(id, uniqueCredentialName("翻译服务"), CredentialPurpose.Translation, key)
+            }
+            connections.save(credentialId, id, name, protocol, address)
+        }
+        return id
+    }
+
+    suspend fun deleteTranslationConnection(credentialId: String) {
+        updateTranslationCredentials(credentialId, null) { connections.remove(credentialId) }
+    }
+
+    private suspend fun updateTranslationCredentials(previousId: String?, id: String?, change: suspend () -> Unit) {
+        try {
+            database.withWriteTransaction {
+                change()
+                if (previousId != null && previousId != id && dao.credentialReferenceCount(previousId) == 0) {
+                    dao.deleteCredential(previousId)
+                }
+            }
+        } finally {
+            // Keystore files do not participate in Room transactions. Check the committed
+            // metadata after both successful edits and rollbacks before removing any file.
+            if (previousId != id) withContext(NonCancellable) {
+                for (candidate in listOfNotNull(previousId, id)) {
+                    if (dao.credential(candidate) == null) credentials.delete(candidate)
+                }
+            }
+        }
+    }
+
+    suspend fun rememberTranslationModel(
+        credentialId: String,
+        model: String,
+        reasoningLevel: TranslationReasoningLevel,
+        routing: OpenRouterRoutingPolicy,
+        targetLanguage: String = DefaultProbeTargetLanguage,
+    ) = connections.remember(credentialId, model, reasoningLevel, routing, targetLanguage)
+
+    private suspend fun translationKey(credentialId: String?, endpoint: String, inlineKey: String?): String {
+        inlineKey?.takeIf(String::isNotBlank)?.let { return validatedApiKey(it) }
+        val connection = connections.requireOrigin(requireNotNull(credentialId), endpoint)
+        return validatedApiKey(credentials.get(connection.credentialId))
+    }
+
     suspend fun discoverTranslationModels(
         protocol: TranslationProtocol,
         endpoint: String,
@@ -155,7 +221,7 @@ class SyncTextRepository(
         apiKey: String? = null,
     ): List<DiscoveredTranslationModel> {
         val catalog = modelCatalog ?: return emptyList()
-        val resolvedKey = validatedApiKey(apiKey?.takeIf(String::isNotBlank) ?: credentials.get(requireNotNull(credentialId)))
+        val resolvedKey = translationKey(credentialId, endpoint, apiKey)
         return catalog.fetch(protocol, endpoint, resolvedKey)
     }
 
@@ -166,7 +232,7 @@ class SyncTextRepository(
         apiKey: String? = null,
     ): List<OpenRouterProviderOption> {
         val catalog = modelCatalog ?: return emptyList()
-        val resolvedKey = validatedApiKey(apiKey?.takeIf(String::isNotBlank) ?: credentials.get(requireNotNull(credentialId)))
+        val resolvedKey = translationKey(credentialId, endpoint, apiKey)
         return catalog.fetchOpenRouterProviders(endpoint, model, resolvedKey)
     }
 
@@ -183,19 +249,18 @@ class SyncTextRepository(
         openRouterRouting: OpenRouterRoutingPolicy = OpenRouterRoutingPolicy(),
     ) {
         val tester = requireNotNull(connectionTester) { "Translation connection test is unavailable" }
-        val resolvedKey =
-            validatedApiKey(
-                apiKey?.takeIf(String::isNotBlank) ?: credentials.get(requireNotNull(credentialId)),
-            )
+        val resolvedKey = translationKey(credentialId, endpoint, apiKey)
         val current = loadConfig()
         tester.testTranslation(
             protocol = protocol,
             endpoint = endpoint,
             model = model,
             apiKey = resolvedKey,
-            targetLanguage = current?.targetLanguage ?: DefaultProbeTargetLanguage,
+            targetLanguage = current?.targetLanguage
+                ?: database.translationConnectionDao().selectedTargetLanguage()
+                ?: DefaultProbeTargetLanguage,
             reasoningLevel = reasoningLevel,
-            userAgent = current?.translationUserAgent,
+            userAgent = credentialId?.let { database.translationConnectionDao().connection(it)?.userAgent },
             openRouterRouting = openRouterRouting,
         )
     }
@@ -222,7 +287,7 @@ class SyncTextRepository(
         val normalizedTranslationSecret = translationSecret?.trim()?.takeIf(String::isNotBlank)?.let(::validatedApiKey)
         val sharedCredentialId =
             config.asrCredentialId
-                .takeIf { it.isNotBlank() && it == config.translationCredentialId }
+                .takeIf { it.isNotBlank() && it == config.translationCredentialId && dao.credentialReferenceCount(it) == 0 }
         val (asrCredentialId, translationCredentialId) =
             if (sharedCredentialId != null) {
                 when {
@@ -333,22 +398,26 @@ class SyncTextRepository(
         secret: String,
     ): CredentialMetadata {
         val normalizedSecret = validatedApiKey(secret)
-        val id = credentialId ?: newId()
-        val existing = dao.credential(id)
+        val normalizedName = name.trim().also { require(it.isNotBlank()) }
+        val previous = credentialId?.let { dao.credential(it) }
+        val detach = previous != null && previous.purpose != CredentialPurpose.Asr.name &&
+            dao.credentialReferenceCount(previous.credentialId) > 0
+        val id = credentialId?.takeUnless { detach } ?: newId()
+        val existing = previous?.takeUnless { detach }
         val timestamp = nowMs()
         val previousSecret = existing?.let { runCatching { credentials.get(id) }.getOrNull() }
         val effectivePurpose =
             if (existing?.purpose == CredentialPurpose.Shared.name) CredentialPurpose.Shared else purpose
-        credentials.put(id, normalizedSecret)
         val entity =
             CredentialMetadataEntity(
                 credentialId = id,
-                name = name.trim().also { require(it.isNotBlank()) },
+                name = if (detach) uniqueCredentialName(normalizedName) else normalizedName,
                 purpose = effectivePurpose.name,
                 maskedValue = maskCredential(normalizedSecret),
                 createdAtMs = existing?.createdAtMs ?: timestamp,
                 updatedAtMs = timestamp,
             )
+        credentials.put(id, normalizedSecret)
         runCatching { dao.upsertCredential(entity) }
             .onFailure {
                 if (previousSecret == null) {
@@ -445,7 +514,7 @@ class SyncTextRepository(
                 updatedAtMs = timestamp,
             ).toEntity()
         database.withWriteTransaction {
-            dao.upsertScheme(entity)
+            dao.upsertScheme(if (entity.isDefault) connections.bindSelection(entity) else entity)
             if (entity.isDefault) dao.clearOtherDefaultSchemes(entity.schemeId)
         }
         return requireNotNull(dao.scheme(entity.schemeId)).toDomain()
@@ -1551,23 +1620,12 @@ class SyncTextRepository(
 
     private fun SyncTextScheme.normalizedAndValidated(): SyncTextScheme {
         val normalizedAsrEndpoint = asrProfile.normalizedAsrEndpoint(asrEndpoint)
-        val endpoint = translationEndpoint?.trim()?.removeSuffix("/")?.takeIf(String::isNotBlank)
+        val endpoint = translationEndpoint?.takeIf(String::isNotBlank)?.let(::normalizeTranslationEndpoint)
         val model = translationModel?.trim()?.takeIf(String::isNotBlank)
         val credentialId = translationCredentialId?.trim()?.takeIf(String::isNotBlank)
         val configuredParts = listOf(endpoint, model, credentialId).count { it != null }
         require(configuredParts == 0 || configuredParts == 3) { "Translation configuration is incomplete" }
-        endpoint?.let { normalizeHttpsEndpoint(it.replace("{model}", "model"), "Translation endpoint") }
         val userAgent = translationUserAgent?.trim()?.takeIf(String::isNotBlank)
-        val providerTag = openRouterRouting.providerTag?.trim()?.takeIf(String::isNotBlank)
-        val usesOpenRouterRouting =
-            translationProtocol == TranslationProtocol.ChatCompletions &&
-                endpoint?.let(::isOfficialOpenRouterEndpoint) == true
-        if (usesOpenRouterRouting && openRouterRouting.mode == OpenRouterRoutingMode.Provider) {
-            require(providerTag != null) { "OpenRouter provider is required for provider routing" }
-            require(providerTag.length <= 128 && providerTag.all { it.code in 0x21..0x7f }) {
-                "OpenRouter provider is invalid"
-            }
-        }
         require(userAgent == null || userAgent.length <= MaxUserAgentLength) {
             "Translation User-Agent must not exceed $MaxUserAgentLength characters"
         }
@@ -1582,7 +1640,7 @@ class SyncTextRepository(
             translationUserAgent = userAgent,
             translationModel = model,
             translationCredentialId = credentialId,
-            openRouterRouting = openRouterRouting.copy(providerTag = providerTag),
+            openRouterRouting = openRouterRouting.normalizedForTranslation(translationProtocol, endpoint),
             defaultTargetLanguage = LanguageTags.normalize(defaultTargetLanguage),
         )
     }
@@ -1677,6 +1735,13 @@ private fun SyncTextScheme.toConfig() =
         presentationMode = defaultPresentationMode,
         translationUserAgent = translationUserAgent,
     )
+
+private fun normalizeTranslationEndpoint(value: String): String {
+    val endpoint = value.trim().removeSuffix("/")
+    // A model placeholder is valid in a resource path, never in the host receiving a key.
+    normalizeHttpsEndpoint(endpoint.replace("{model}", "%7Bmodel%7D"), "Translation endpoint")
+    return endpoint
+}
 
 private fun normalizeHttpsEndpoint(value: String, label: String): String {
     val endpoint = value.trim().removeSuffix("/")

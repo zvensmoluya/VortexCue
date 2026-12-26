@@ -34,7 +34,9 @@ V1 不包含：
 - 翻译协议、HTTPS Endpoint、Model 和翻译凭据引用；
 - 默认目标语言与展示模式。
 
-应用支持多个方案及一个默认方案。编辑方案只影响新任务。继续或重试原任务时，沿用该 attempt 的模型和配置快照。更新同一凭据 ID 可以修复引用该凭据的旧任务。凭据可以标记为 ASR、翻译或共用；仍被方案或任务引用时禁止删除。
+内部保留多个方案及一个默认方案。配置页只维护当前方案。翻译连接由凭据 ID 标识，绑定协议、地址、可选名称和 User-Agent。模型偏好按 `(credentialId, model)` 保存思考强度、OpenRouter 路由和最近使用时间。当前选中行还保存共享目标语言，供尚未配置 ASR 时恢复。完整方案和选中行在同一事务内更新，执行任务仍以方案为准。
+
+切换模型只影响新任务。替换翻译 Key 时创建新的凭据 ID，同源编辑保留模型偏好。跨源编辑需新 Key 并清空旧选择。继续或重试原任务时沿用该 attempt 的配置快照和密钥引用。删除连接同步移除其模型偏好，仍被其他方案、任务或 ASR 引用的密钥继续保留。
 
 `GenerationRequest` 的输入只有：
 
@@ -65,7 +67,7 @@ V1 不包含：
 
 ## 3. 持久化、Revision 与私有资产
 
-Room v19 使用关系表表达 credential metadata、scheme、task、不可变 task snapshot、attempt、ASR window、source preparation checkpoint、translation batch、request attempt、generated slot / result、runner lease、queue control、diagnostic event、Artifact metadata、Timeline revision 和 revision-artifact manifest。任务表额外保存可变的计费网络许可和当前网络等待原因，不通过改写 immutable snapshot 表达运行期授权。不得重新引入聚合 JSON 快照或把完整 cue 正文存入 Room。
+Room v20 使用关系表表达 credential metadata、translation connection、translation model preference、scheme、task、不可变 task snapshot、attempt、ASR window、source preparation checkpoint、translation batch、request attempt、generated slot / result、runner lease、queue control、diagnostic event、Artifact metadata、Timeline revision 和 revision-artifact manifest。任务表额外保存可变的计费网络许可和当前网络等待原因，不通过改写 immutable snapshot 表达运行期授权。不得重新引入聚合 JSON 快照或把完整 cue 正文存入 Room。
 
 正文统一保存到 `noBackupFilesDir/text_artifacts/<kind>/<prefix>/<artifactId>.bin`。Artifact ID 是完整确定性 envelope 的 SHA-256；envelope 包含 magic、schema / codec / canonicalizer version、kind 和长度前缀 payload。decoder 必须拒绝未知版本、损坏、截断和 metadata/hash 不一致。SRT / VTT / ASS / LRC 仅是导入边界格式，不再作为内部 checkpoint 或 result 协议。
 

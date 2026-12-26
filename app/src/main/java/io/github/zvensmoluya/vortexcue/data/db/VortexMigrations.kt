@@ -404,6 +404,76 @@ internal val MIGRATION_18_19 =
         }
     }
 
+internal val MIGRATION_19_20 =
+    object : Migration(19, 20) {
+        override suspend fun migrate(connection: SQLiteConnection) {
+            connection.execSQL(
+                """
+                CREATE TABLE translation_connection (
+                    credential_id TEXT NOT NULL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    user_agent TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    FOREIGN KEY (credential_id) REFERENCES sync_text_credential (credential_id)
+                        ON UPDATE CASCADE ON DELETE NO ACTION
+                )
+                """.trimIndent(),
+            )
+            connection.execSQL(
+                """
+                CREATE TABLE translation_model_preference (
+                    credential_id TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    reasoning_level TEXT NOT NULL,
+                    routing_mode TEXT NOT NULL,
+                    provider TEXT,
+                    allow_fallbacks INTEGER NOT NULL,
+                    last_used_at_ms INTEGER NOT NULL,
+                    selected_target_language TEXT,
+                    PRIMARY KEY (credential_id, model),
+                    FOREIGN KEY (credential_id) REFERENCES translation_connection (credential_id)
+                        ON UPDATE CASCADE ON DELETE CASCADE
+                )
+                """.trimIndent(),
+            )
+            // A legacy credential can appear in several schemes. Bind it to one endpoint,
+            // preferring the active scheme even if another scheme was edited more recently.
+            val activeScheme = "SELECT scheme_id FROM sync_text_scheme ORDER BY is_default DESC, name, scheme_id LIMIT 1"
+            connection.execSQL(
+                """
+                INSERT OR IGNORE INTO translation_connection
+                    (credential_id, name, protocol, endpoint, user_agent, created_at_ms)
+                SELECT c.credential_id, '', s.translation_protocol, s.translation_endpoint,
+                    s.translation_user_agent, c.created_at_ms
+                FROM sync_text_scheme s
+                JOIN sync_text_credential c ON c.credential_id = s.translation_credential_id
+                WHERE s.translation_endpoint LIKE 'https://_%'
+                  AND TRIM(s.translation_model) <> ''
+                ORDER BY s.scheme_id = ($activeScheme) DESC, s.updated_at_ms DESC, s.scheme_id
+                """.trimIndent(),
+            )
+            connection.execSQL(
+                """
+                INSERT OR IGNORE INTO translation_model_preference (
+                    credential_id, model, reasoning_level, routing_mode, provider, allow_fallbacks,
+                    last_used_at_ms, selected_target_language
+                )
+                SELECT c.credential_id, s.translation_model, s.translation_reasoning_level,
+                    s.translation_openrouter_routing_mode, s.translation_openrouter_provider,
+                    s.translation_openrouter_allow_fallbacks, s.updated_at_ms,
+                    CASE WHEN s.scheme_id = ($activeScheme) THEN s.default_target_language END AS selected_target_language
+                FROM sync_text_scheme s
+                JOIN translation_connection c ON c.credential_id = s.translation_credential_id
+                    AND c.protocol = s.translation_protocol AND c.endpoint = s.translation_endpoint
+                WHERE TRIM(s.translation_model) <> ''
+                ORDER BY selected_target_language IS NOT NULL DESC, s.updated_at_ms DESC, s.scheme_id
+                """.trimIndent(),
+            )
+        }
+    }
+
 // Room enables foreign keys in onOpen, after migration. Freeze the IDs before deleting
 // locators and explicitly remove children first, even on connections without cascades.
 private fun SQLiteConnection.removeUnusedScannedVideos(orphanedOnly: Boolean) {

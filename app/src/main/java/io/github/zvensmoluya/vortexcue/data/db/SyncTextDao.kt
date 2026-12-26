@@ -27,6 +27,7 @@ interface SyncTextDao {
 
     @Query(
         "SELECT " +
+            "(SELECT COUNT(*) FROM translation_connection WHERE credential_id = :credentialId) + " +
             "(SELECT COUNT(*) FROM sync_text_scheme WHERE asr_credential_id = :credentialId OR translation_credential_id = :credentialId) + " +
             "(SELECT COUNT(*) FROM generation_attempt WHERE asr_credential_id = :credentialId OR translation_credential_id = :credentialId)",
     )

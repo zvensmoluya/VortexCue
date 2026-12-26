@@ -31,6 +31,8 @@ import androidx.sqlite.driver.AndroidSQLiteDriver
         CurrentPlaybackSessionEntity::class,
         CurrentQueueEntryEntity::class,
         CredentialMetadataEntity::class,
+        TranslationConnectionEntity::class,
+        TranslationModelPreferenceEntity::class,
         SyncTextSchemeEntity::class,
         GenerationTaskEntity::class,
         GenerationTaskSnapshotEntity::class,
@@ -53,7 +55,7 @@ import androidx.sqlite.driver.AndroidSQLiteDriver
     ],
     // The new content model intentionally allows a destructive upgrade. Original
     // media remains in user storage; only app-owned indexes are rebuilt.
-    version = 19,
+    version = 20,
     autoMigrations = [
         AutoMigration(from = 2, to = 3),
         AutoMigration(from = 4, to = 5),
@@ -69,6 +71,8 @@ abstract class VortexDatabase : RoomDatabase() {
     abstract fun workDao(): WorkDao
 
     abstract fun syncTextDao(): SyncTextDao
+
+    abstract fun translationConnectionDao(): TranslationConnectionDao
 
     abstract fun textStorageDao(): TextStorageDao
 
@@ -93,6 +97,7 @@ abstract class VortexDatabase : RoomDatabase() {
                     MIGRATION_16_17,
                     MIGRATION_17_18,
                     MIGRATION_18_19,
+                    MIGRATION_19_20,
                 )
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()

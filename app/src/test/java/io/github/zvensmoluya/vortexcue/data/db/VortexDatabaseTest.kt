@@ -105,6 +105,30 @@ class VortexDatabaseTest {
     }
 
     @Test
+    fun translationConnectionOwnsPreferencesButOnlyReferencesItsCredential() = runBlocking {
+        val credentials = database.syncTextDao()
+        val connections = database.translationConnectionDao()
+        credentials.upsertCredential(CredentialMetadataEntity("key", "Test", "Shared", "***", 1, 1))
+        connections.upsertConnection(TranslationConnectionEntity("key", "", "Responses", "https://example.test", null, 1))
+        val model = TranslationModelPreferenceEntity("key", "chat", "Low", "Auto", null, true, 2, selectedTargetLanguage = "ja")
+        connections.upsertPreference(model)
+        connections.upsertPreference(model.copy(model = "other", lastUsedAtMs = 3, selectedTargetLanguage = null))
+        assertEquals(1, credentials.credentialReferenceCount("key"))
+        assertEquals(3L, connections.latestUsedAtMs())
+        assertEquals("ja", connections.selectedTargetLanguage())
+        connections.clearSelection()
+        assertNull(connections.selectedTargetLanguage())
+        val models = connections.preferences("key")
+        assertEquals(listOf("other", "chat"), models.map { it.model })
+        assertTrue(models.all { it.selectedTargetLanguage == null })
+
+        assertEquals(1, connections.deleteConnection("key"))
+        assertTrue(connections.preferences("key").isEmpty())
+        assertEquals(0, credentials.credentialReferenceCount("key"))
+        assertNotNull(credentials.credential("key"))
+    }
+
+    @Test
     fun streamActivitySurvivesWriterRecreationAndOnlyPublishesRealDeltas() = runBlocking {
         insertContent("stream", "content://media/stream")
         val syncTextDao = database.syncTextDao()
@@ -937,6 +961,90 @@ class VortexDatabaseTest {
 
         helper.runMigrationsAndValidate(19, listOf(MIGRATION_18_19)).use { connection ->
             connection.assertMediaIndexes("picked", "audio", "alias", "frozen")
+        }
+    }
+
+    @Test
+    fun versionNineteenBindsEachCredentialToOneConnectionAndPreservesTheActiveModel() = runBlocking {
+        val helper = migrationHelper("migration-v19-v20.db")
+        helper.createDatabase(19).use { connection ->
+            insertPausedTask(connection)
+            insertAttempt(connection, "attempt", 0)
+            connection.execSQL(
+                """
+                UPDATE sync_text_scheme SET translation_credential_id = 'key', translation_model = 'chat',
+                    translation_endpoint = 'https://openrouter.ai/api/v1', translation_user_agent = 'Player',
+                    translation_reasoning_level = 'Low', default_target_language = 'zh-TW'
+                """.trimIndent(),
+            )
+            connection.execSQL(
+                "UPDATE generation_attempt SET translation_credential_id = 'key', translation_model = 'frozen'",
+            )
+            connection.execSQL("INSERT INTO sync_text_credential VALUES ('other', 'Other', 'Translation', '***', 2, 2)")
+            connection.execSQL(
+                """
+                INSERT INTO sync_text_scheme (
+                    scheme_id, name, asr_profile, asr_credential_id, asr_endpoint, translation_protocol,
+                    translation_credential_id, translation_endpoint, translation_model, default_target_language,
+                    default_presentation_mode, is_default, created_at_ms, updated_at_ms
+                ) VALUES
+                    ('old', 'A', 'OpenRouterWhisperV1', 'key', 'https://openrouter.ai/api/v1', 'Responses',
+                        'key', 'https://old.example/v1', 'old-model', 'zh-CN', 'TargetOnly', 0, 2, 100),
+                    ('same', 'B', 'OpenRouterWhisperV1', 'key', 'https://openrouter.ai/api/v1', 'ChatCompletions',
+                        'key', 'https://openrouter.ai/api/v1', 'chat', 'zh-CN', 'TargetOnly', 0, 2, 50),
+                    ('second', 'C', 'OpenRouterWhisperV1', 'key', 'https://openrouter.ai/api/v1', 'Responses',
+                        'other', 'https://other.example/v1', 'chat', 'zh-CN', 'TargetOnly', 0, 2, 3)
+                """.trimIndent(),
+            )
+        }
+
+        helper.runMigrationsAndValidate(20, listOf(MIGRATION_19_20)).use { connection ->
+            connection.prepare(
+                """
+                SELECT credential_id, protocol, endpoint, user_agent, model, reasoning_level,
+                    routing_mode, provider, allow_fallbacks, selected_target_language
+                FROM translation_connection JOIN translation_model_preference USING (credential_id)
+                ORDER BY credential_id, model
+                """.trimIndent(),
+            ).use { rows ->
+                assertTrue(rows.step())
+                assertEquals("key", rows.getText(0))
+                assertEquals("ChatCompletions", rows.getText(1))
+                assertEquals("https://openrouter.ai/api/v1", rows.getText(2))
+                assertEquals("Player", rows.getText(3))
+                assertEquals("chat", rows.getText(4))
+                assertEquals("Low", rows.getText(5))
+                assertEquals("Provider", rows.getText(6))
+                assertEquals("translator", rows.getText(7))
+                assertEquals(0L, rows.getLong(8))
+                assertEquals("zh-TW", rows.getText(9))
+                assertTrue(rows.step())
+                assertEquals("other", rows.getText(0))
+                assertEquals("Responses", rows.getText(1))
+                assertEquals("chat", rows.getText(4))
+                assertTrue(rows.isNull(9))
+                assertFalse(rows.step())
+            }
+            connection.prepare(
+                "SELECT asr_credential_id, translation_credential_id, translation_model FROM generation_attempt",
+            ).use { row ->
+                assertTrue(row.step())
+                assertEquals("key", row.getText(0))
+                assertEquals("key", row.getText(1))
+                assertEquals("frozen", row.getText(2))
+            }
+            connection.assertForeignKeyViolations(0)
+        }
+    }
+
+    @Test
+    fun versionNineteenDoesNotTurnAsrCredentialsIntoTranslationConnections() = runBlocking {
+        val helper = migrationHelper("migration-v19-asr.db")
+        helper.createDatabase(19).use { connection -> insertPausedTask(connection) }
+        helper.runMigrationsAndValidate(20, listOf(MIGRATION_19_20)).use { connection ->
+            connection.prepare("SELECT * FROM translation_connection").use { assertFalse(it.step()) }
+            connection.prepare("SELECT * FROM translation_model_preference").use { assertFalse(it.step()) }
+            connection.assertForeignKeyViolations(0)
         }
     }
 

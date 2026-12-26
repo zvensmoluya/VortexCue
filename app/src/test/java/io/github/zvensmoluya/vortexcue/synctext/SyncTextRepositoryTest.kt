@@ -42,6 +42,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -97,6 +98,198 @@ class SyncTextRepositoryTest {
     fun tearDown() {
         scope.cancel()
         database.close()
+    }
+
+    @Test
+    fun `translation only selection keeps each key and model independent before ASR setup`() = runBlocking {
+        val endpoint = "https://openrouter.ai/api/v1"
+        val protocol = TranslationProtocol.ChatCompletions
+        val route = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "translator", allowFallbacks = false)
+        val first = repository.saveTranslationConnection(null, "", protocol, endpoint, "first")
+        repository.rememberTranslationModel(first, "same", TranslationReasoningLevel.Low, route)
+        val second = repository.saveTranslationConnection(null, "Second", protocol, endpoint, "second")
+        val dao = database.translationConnectionDao()
+        assertTrue(
+            runCatching {
+                repository.rememberTranslationModel(second, "model", TranslationReasoningLevel.Low, route.copy(providerTag = "bad tag"))
+            }.isFailure,
+        )
+        assertEquals("zh-CN", dao.preferences(first).single().selectedTargetLanguage)
+        assertTrue(dao.preferences(second).isEmpty())
+        repository.rememberTranslationModel(second, "same", TranslationReasoningLevel.High, OpenRouterRoutingPolicy())
+        repository.rememberTranslationModel(first, "other", TranslationReasoningLevel.Off, OpenRouterRoutingPolicy())
+        repository.rememberTranslationModel(first, "same", TranslationReasoningLevel.Medium, route, "en_us")
+
+        val connections = withTimeout(5_000L) {
+            repository.translationConnections.first {
+                it.size == 2 && it.first().models.firstOrNull()?.reasoningLevel == TranslationReasoningLevel.Medium
+            }
+        }
+        assertNull(repository.loadConfig())
+        assertEquals(listOf(first, second), connections.map { it.credentialId })
+        assertEquals(listOf("same", "other"), connections.first().models.map { it.model })
+        assertEquals(route, connections.flatMap { it.models }.single { it.isSelected }.routing)
+        assertEquals("en-US", connections.first().models.first().selectedTargetLanguage)
+        assertEquals(TranslationReasoningLevel.High, connections.last().models.single().reasoningLevel)
+        assertEquals("first", credentials.get(first))
+        assertEquals("second", credentials.get(second))
+
+        repository.deleteTranslationConnection(first)
+        assertFalse(credentials.contains(first))
+        assertTrue(dao.preferences(first).isEmpty())
+        assertNull(dao.preferences(second).single().selectedTargetLanguage)
+        assertTrue(credentials.contains(second))
+    }
+
+    @Test
+    fun `language changes before ASR survive a fresh read and follow the selected model`() = runBlocking {
+        val id = repository.saveTranslationConnection(null, "", TranslationProtocol.Responses, "https://example.test", "key")
+        suspend fun select(model: String, language: String) =
+            repository.rememberTranslationModel(id, model, TranslationReasoningLevel.Low, OpenRouterRoutingPolicy(), language)
+        suspend fun readSelection() =
+            withTimeout(5_000L) {
+                TranslationConnections(database) { clock++ }.observe().first().single().models.single { it.isSelected }
+            }
+
+        select("model", "zh")
+        select("model", "zh_tw")
+        assertEquals("zh-TW", readSelection().selectedTargetLanguage)
+        assertTrue(runCatching { select("other", " ") }.isFailure)
+        assertEquals("model", readSelection().model)
+        select("other", "zh-TW")
+        val selected = readSelection()
+        assertEquals("other", selected.model)
+        assertEquals("zh-TW", selected.selectedTargetLanguage)
+        assertEquals("zh-TW", database.translationConnectionDao().selectedTargetLanguage())
+        assertNull(repository.loadConfig())
+    }
+
+    @Test
+    fun `switching keys in the active config remembers each model without rewriting ASR`() = runBlocking {
+        val initial = saveSharedConfig()
+        val other = repository.saveTranslationConnection(
+            null, "Second", initial.translationProtocol, requireNotNull(initial.translationEndpoint), "second",
+        )
+        val dao = database.translationConnectionDao()
+        val second = repository.saveConfig(
+            initial.copy(
+                translationCredentialId = other,
+                translationReasoningLevel = TranslationReasoningLevel.High,
+                openRouterRouting = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Price),
+                targetLanguage = "en_us",
+            ),
+        )
+        assertEquals("shared", second.asrCredentialId)
+        assertEquals(initial.configId, second.configId)
+        assertNull(dao.preferences("shared").single().selectedTargetLanguage)
+        assertEquals("en-US", dao.preferences(other).single().selectedTargetLanguage)
+        repository.saveConfig(second.copy(translationModel = "another"))
+        repository.saveConfig(initial.copy(translationReasoningLevel = TranslationReasoningLevel.Medium))
+        val current = dao.preferences("shared").single()
+        assertEquals(initial.targetLanguage, current.selectedTargetLanguage)
+        assertEquals("translator", current.provider)
+        assertEquals(TranslationReasoningLevel.Medium.name, current.reasoningLevel)
+        val history = dao.preferences(other)
+        assertEquals(listOf("another", "model"), history.map { it.model })
+        assertTrue(history.all { it.selectedTargetLanguage == null })
+        assertEquals(OpenRouterRoutingMode.Price.name, history.last().routingMode)
+        assertEquals(TranslationReasoningLevel.High.name, history.last().reasoningLevel)
+        repository.deleteTranslationConnection("shared")
+        assertNull(repository.loadConfig()?.translationModel)
+        assertEquals("shared", repository.loadConfig()?.asrCredentialId)
+        assertNull(dao.selectedTargetLanguage())
+        assertTrue(credentials.contains("shared"))
+    }
+
+    private suspend fun saveSharedConfig(): SyncTextConfig {
+        repository.saveCredential("shared", "Shared", CredentialPurpose.Shared, "original")
+        return repository.saveConfig(
+            SyncTextConfig(
+                configId = "",
+                asrEndpoint = OpenRouterAsrEngine.OpenRouterBaseUrl,
+                asrProfile = AsrProfile.OpenRouterWhisperV1,
+                asrCredentialId = "shared",
+                translationProtocol = TranslationProtocol.ChatCompletions,
+                translationEndpoint = "https://openrouter.ai/api/v1",
+                translationModel = "model",
+                translationCredentialId = "shared",
+                translationReasoningLevel = TranslationReasoningLevel.Low,
+                openRouterRouting = OpenRouterRoutingPolicy(OpenRouterRoutingMode.Provider, "translator", allowFallbacks = false),
+                targetLanguage = "zh-CN",
+                presentationMode = TextPresentationMode.TargetOnly,
+            ),
+        )
+    }
+
+    @Test
+    fun `rotating a shared key leaves ASR and frozen translation attempts on their own credentials`() = runBlocking {
+        insertContentWithTextTrack()
+        val initial = saveSharedConfig()
+        val asr = repository.saveCredential("shared", "Speech", CredentialPurpose.Asr, "speech")
+        assertTrue(asr.credentialId != "shared")
+        val config = repository.saveConfig(initial.copy(asrCredentialId = asr.credentialId))
+        val task = repository.submit(
+            GenerationRequest(ContentId, GenerationInput.AudioTrack(), GenerationOutput.SourceOnly, config.configId),
+        )
+        val replacement = repository.saveTranslationConnection(
+            "shared", "New", config.translationProtocol, requireNotNull(config.translationEndpoint), "replacement",
+        )
+
+        val dao = database.translationConnectionDao()
+        assertNull(dao.connection("shared"))
+        assertTrue(dao.preferences("shared").isEmpty())
+        val model = dao.preferences(replacement).single()
+        assertEquals(config.targetLanguage, model.selectedTargetLanguage)
+        assertEquals("model", model.model)
+        assertEquals(TranslationReasoningLevel.Low.name, model.reasoningLevel)
+        assertEquals("translator", model.provider)
+        assertFalse(model.allowFallbacks)
+        assertEquals(config.copy(translationCredentialId = replacement), repository.loadConfig())
+        assertEquals("shared", repository.currentAttempt(task.taskId)?.translationCredentialId)
+        assertEquals("original", credentials.get("shared"))
+        assertEquals("replacement", credentials.get(replacement))
+        assertEquals("speech", credentials.get(asr.credentialId))
+
+        repository.deleteTranslationConnection(replacement)
+        assertFalse(credentials.contains(replacement))
+        assertTrue(runCatching { repository.saveConfig(config) }.isFailure)
+        assertTrue(runCatching { repository.saveConfig(config.copy(translationCredentialId = replacement)) }.isFailure)
+        val remaining = requireNotNull(repository.loadConfig())
+        assertEquals(asr.credentialId, remaining.asrCredentialId)
+        assertNull(remaining.translationModel)
+        assertNull(remaining.translationCredentialId)
+        assertEquals("original", credentials.get("shared"))
+    }
+
+    @Test
+    fun `an origin change needs a new key and does not transfer models or ASR`() = runBlocking {
+        val config = saveSharedConfig()
+        val protocol = config.translationProtocol
+        val sameHost = "https://OPENROUTER.ai:443/new/path"
+        val otherHost = "https://other.example/api/v1"
+        assertTrue(sameTranslationOrigin(requireNotNull(config.translationEndpoint), sameHost))
+        assertFalse(sameTranslationOrigin(sameHost, "http://openrouter.ai/new/path"))
+        assertFalse(sameTranslationOrigin(sameHost, "https://openrouter.ai:444/new/path"))
+        assertTrue(sameTranslationOrigin(sameHost, "https://openrouter.ai/models/{model}:generateContent"))
+        assertTrue(
+            runCatching {
+                repository.saveTranslationConnection(null, "", protocol, "https://{model}.example/v1", "new")
+            }.isFailure,
+        )
+        assertTrue(runCatching { repository.saveTranslationConnection("shared", "", protocol, otherHost, null) }.isFailure)
+        assertTrue(runCatching { repository.saveConfig(config.copy(translationEndpoint = otherHost)) }.isFailure)
+        assertEquals(config, repository.loadConfig())
+
+        assertEquals("shared", repository.saveTranslationConnection("shared", "Renamed", protocol, sameHost, null))
+        assertEquals(sameHost, repository.loadConfig()?.translationEndpoint)
+        assertTrue(runCatching { repository.saveConfig(config) }.isFailure)
+        val replacement = repository.saveTranslationConnection("shared", "", protocol, otherHost, "new")
+        assertTrue(database.translationConnectionDao().preferences(replacement).isEmpty())
+        val remaining = requireNotNull(repository.loadConfig())
+        assertNull(remaining.translationCredentialId)
+        assertEquals("shared", remaining.asrCredentialId)
+        assertEquals("original", credentials.get("shared"))
+        assertEquals("new", credentials.get(replacement))
     }
 
     @Test
