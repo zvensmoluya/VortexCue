@@ -11,8 +11,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import io.github.zvensmoluya.vortexcue.core.model.*
@@ -22,6 +26,8 @@ import io.github.zvensmoluya.vortexcue.subtitle.SubtitleTimeline
 import io.github.zvensmoluya.vortexcue.synctext.GeneratedResultCompleteness
 import io.github.zvensmoluya.vortexcue.synctext.TextPresentationMode
 import io.github.zvensmoluya.vortexcue.ui.theme.VortexCueTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -56,6 +62,89 @@ class PlayerSubtitleComposeTest {
     )
     private var embeddedCueTrackId by mutableStateOf<String?>(null)
     private var translationRequested = false
+    private lateinit var exoPlayer: ExoPlayer
+
+    @Test
+    fun tappingCurrentSourceAndAdjacentTranslationSeeksWithoutChangingPlaybackIntent() {
+        showBilingualPlayer()
+        compose.onNodeWithText("原文1").performClick()
+        compose.runOnIdle {
+            assertEquals(1_500L, exoPlayer.currentPosition)
+            assertFalse(exoPlayer.playWhenReady)
+            exoPlayer.playWhenReady = true
+        }
+        compose.onNodeWithText("译文2").performClick()
+        compose.runOnIdle {
+            assertEquals(3_500L, exoPlayer.currentPosition)
+            assertTrue(exoPlayer.playWhenReady)
+        }
+        compose.onNodeWithText("原文2").assertIsDisplayed()
+    }
+
+    @Test
+    fun browsingKeepsTheVisibleRevisionUntilReturningWithoutSeeking() {
+        showBilingualPlayer()
+        browseAhead()
+        compose.runOnIdle { session = session.copy(generatedText = bilingualText("新译")) }
+        compose.onNodeWithText("译文3").assertIsDisplayed()
+        compose.onNodeWithText("新译3").assertDoesNotExist()
+        compose.onNodeWithText("回到当前").performClick()
+        compose.onNodeWithText("新译1").assertIsDisplayed()
+        compose.onNodeWithText("回到当前").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(2_500L, exoPlayer.currentPosition) }
+    }
+
+    @Test
+    fun tappingABrowsedPairSeeksToItsCalibratedStartAndResumesFollowing() {
+        showBilingualPlayer()
+        browseAhead()
+        compose.onNodeWithText("原文3").performClick()
+        compose.onNodeWithText("回到当前").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(5_500L, exoPlayer.currentPosition)
+            assertFalse(exoPlayer.playWhenReady)
+        }
+        compose.onNodeWithText("译文3").assertIsDisplayed()
+    }
+
+    @Test
+    fun explicitDisplayModeChangeTakesEffectEvenWhilePausedAndBrowsing() {
+        showBilingualPlayer()
+        browseAhead()
+        compose.runOnIdle {
+            val translation = requireNotNull(session.generatedText)
+            session = session.copy(generatedText = translation.copy(presentationMode = TextPresentationMode.TargetOnly))
+        }
+        compose.onNodeWithText("回到当前").assertDoesNotExist()
+        compose.onNodeWithText("原文1").assertDoesNotExist()
+        compose.onNodeWithText("译文1").assertIsDisplayed()
+        compose.onNodeWithText("译文0").performClick()
+        compose.runOnIdle { assertEquals(0L, exoPlayer.currentPosition) }
+    }
+
+    private fun browseAhead() {
+        compose.onNodeWithTag("subtitleTimeline").performTouchInput {
+            swipe(center, center.copy(y = height * 0.26f), durationMillis = 700)
+        }
+        compose.onNodeWithText("原文3").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(2_500L, exoPlayer.currentPosition) }
+    }
+
+    private fun bilingualText(translation: String): LoadedGeneratedText {
+        fun timeline(prefix: String) =
+            SubtitleTimeline(List(20) { i -> SubtitleCue(i * 2_000L, (i + 1) * 2_000L, "$prefix$i", "cue-$i") })
+        return source.copy(
+            resultId = translation,
+            sourceTimeline = timeline("原文"),
+            targetTimeline = timeline(translation),
+            presentationMode = TextPresentationMode.SourceTarget,
+        )
+    }
+
+    private fun showBilingualPlayer() {
+        session = session.copy(generatedText = bilingualText("译文"))
+        showPlayer()
+    }
 
     @Test
     fun generatedSourceAndIndependentSubtitleFollowTheOffsetInNormalAndGlow() {
@@ -136,14 +225,19 @@ class PlayerSubtitleComposeTest {
     private fun showPlayer(contentUnit: PlayableContentUnit? = null) {
         compose.setContent {
             val context = LocalContext.current
-            val player = remember { ExoPlayer.Builder(context).build() }
+            val player = remember {
+                ExoPlayer.Builder(context).build().also {
+                    it.setMediaItem(MediaItem.fromUri(media.uri), 2_500L)
+                    exoPlayer = it
+                }
+            }
             DisposableEffect(player) { onDispose { player.release() } }
             var surface by remember { mutableStateOf(PlayerSurface.Normal) }
             VortexCueTheme {
                 PlayerScreen(
                     player = player,
                     session = session,
-                    playback = PlaybackSnapshot(positionMs = 2_500, durationMs = 5_000, playbackState = Player.STATE_READY),
+                    playback = rememberPlaybackSnapshot(player).copy(durationMs = 40_000, playbackState = Player.STATE_READY),
                     surface = surface,
                     displayProfile = DisplayProfile.Balanced,
                     isGlowLandscape = false,

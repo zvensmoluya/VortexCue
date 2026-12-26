@@ -104,12 +104,7 @@ class SyncTextProgressStatusComposeTest {
         compose.setContent {
             VortexCueTheme {
                 SubtitleStage(
-                    previousText = null,
-                    primaryText = null,
-                    secondaryText = null,
-                    nextText = null,
-                    hasPrimaryText = false,
-                    hasSecondaryText = false,
+                    hasText = false,
                     hasGeneratedText = false,
                     hasPartialGeneratedText = false,
                     canTranslate = false,
@@ -137,12 +132,8 @@ class SyncTextProgressStatusComposeTest {
         compose.setContent {
             VortexCueTheme {
                 SubtitleStage(
-                    previousText = "上一句",
-                    primaryText = "当前原文",
-                    secondaryText = null,
-                    nextText = "下一句",
-                    hasPrimaryText = true,
-                    hasSecondaryText = false,
+                    hasText = true,
+                    textContent = { CurrentSubtitle("当前原文", null, true) },
                     hasGeneratedText = true,
                     hasPartialGeneratedText = false,
                     canTranslate = true,
@@ -169,12 +160,7 @@ class SyncTextProgressStatusComposeTest {
         compose.setContent {
             VortexCueTheme {
                 SubtitleStage(
-                    previousText = null,
-                    primaryText = null,
-                    secondaryText = null,
-                    nextText = null,
-                    hasPrimaryText = false,
-                    hasSecondaryText = false,
+                    hasText = false,
                     hasGeneratedText = false,
                     hasPartialGeneratedText = false,
                     canTranslate = false,
@@ -201,12 +187,8 @@ class SyncTextProgressStatusComposeTest {
         compose.setContent {
             VortexCueTheme {
                 SubtitleStage(
-                    previousText = null,
-                    primaryText = "当前原文",
-                    secondaryText = null,
-                    nextText = null,
-                    hasPrimaryText = true,
-                    hasSecondaryText = false,
+                    hasText = true,
+                    textContent = { CurrentSubtitle("当前原文", null, true) },
                     hasGeneratedText = true,
                     hasPartialGeneratedText = false,
                     canTranslate = false,

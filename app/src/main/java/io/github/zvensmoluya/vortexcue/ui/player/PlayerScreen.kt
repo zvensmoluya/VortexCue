@@ -19,7 +19,6 @@ import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -89,6 +88,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -103,7 +103,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
@@ -121,8 +120,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import io.github.zvensmoluya.vortexcue.core.model.*
 import io.github.zvensmoluya.vortexcue.playback.*
-import io.github.zvensmoluya.vortexcue.subtitle.SubtitleCue
-import io.github.zvensmoluya.vortexcue.subtitle.SubtitleTimeline
 import io.github.zvensmoluya.vortexcue.synctext.TextPresentationMode
 import io.github.zvensmoluya.vortexcue.synctext.GeneratedResultCompleteness
 import io.github.zvensmoluya.vortexcue.synctext.GenerationErrorCategory
@@ -203,10 +200,6 @@ internal fun PlayerScreen(
         session.generatedText?.sourceTimeline?.resolve(cuePositionMs).takeIf { canDisplayTimedText }
     val generatedTargetCue =
         session.generatedText?.targetTimeline?.resolve(cuePositionMs).takeIf { canDisplayTimedText }
-    val primaryTimeline =
-        session.generatedText?.targetTimeline
-            ?: session.generatedText?.sourceTimeline
-            ?: session.subtitle?.timeline
     val currentCue =
         if (canDisplayTimedText) {
             generatedTargetCue ?: generatedSourceCue ?: session.subtitle?.timeline?.resolve(cuePositionMs)
@@ -255,8 +248,13 @@ internal fun PlayerScreen(
                 session = session,
                 playback = playback,
                 cuePositionMs = cuePositionMs,
-                currentCue = currentCue,
-                primaryTimeline = primaryTimeline,
+                tracks =
+                    if (canDisplayTimedText && primaryEmbeddedTrack == null) {
+                        session.subtitleTracks(secondaryEmbeddedTrack != null)
+                    } else {
+                        null
+                    },
+                selection = contentUnit?.activeText,
                 primaryText = primaryText,
                 secondaryText = secondaryText,
                 hasPrimaryText = hasPrimaryText,
@@ -406,8 +404,8 @@ private fun NormalPlayer(
     session: ActiveSession,
     playback: PlaybackSnapshot,
     cuePositionMs: Long,
-    currentCue: SubtitleCue?,
-    primaryTimeline: SubtitleTimeline?,
+    tracks: SubtitleTracks?,
+    selection: ActiveTextSelection?,
     primaryText: String?,
     secondaryText: String?,
     hasPrimaryText: Boolean,
@@ -435,7 +433,6 @@ private fun NormalPlayer(
     onShowTimer: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = subtitleContext(primaryTimeline, cuePositionMs, currentCue)
     var queueVisible by rememberSaveable { mutableStateOf(false) }
     val canTranslate =
         if (generatedText == null) {
@@ -473,12 +470,7 @@ private fun NormalPlayer(
         }
 
         SubtitleStage(
-            previousText = context.previous?.text,
-            primaryText = primaryText,
-            secondaryText = secondaryText,
-            nextText = context.next?.text,
-            hasPrimaryText = hasPrimaryText,
-            hasSecondaryText = hasSecondaryText,
+            hasText = hasPrimaryText || hasSecondaryText,
             hasGeneratedText = generatedText != null,
             hasPartialGeneratedText = generatedText?.completeness == GeneratedResultCompleteness.Partial,
             canTranslate = canTranslate,
@@ -491,7 +483,24 @@ private fun NormalPlayer(
             onRetry = onRetrySyncText,
             onAllowMetered = onAllowMeteredSyncText,
             modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
-        )
+        ) {
+            if (tracks != null) {
+                key(session.media.uri, selection, generatedText?.presentationMode, session.subtitleOffsetMs) {
+                    SubtitleTimelineView(
+                        tracks = tracks,
+                        positionMs = cuePositionMs,
+                        liveSecondary = secondaryText.takeIf { hasPrimaryText },
+                        isPlaying = playback.isPlaying,
+                        onSeek = { cue ->
+                            val position = (cue.startMs - session.subtitleOffsetMs).coerceAtLeast(0L)
+                            player.seekTo(if (playback.durationMs > 0) position.coerceAtMost(playback.durationMs) else position)
+                        },
+                    )
+                }
+            } else {
+                CurrentSubtitle(primaryText, secondaryText, hasPrimaryText)
+            }
+        }
 
         playback.errorMessage?.let { message ->
             Column(
@@ -1355,12 +1364,7 @@ internal fun PlayerHeader(
 
 @Composable
 internal fun SubtitleStage(
-    previousText: String?,
-    primaryText: String?,
-    secondaryText: String?,
-    nextText: String?,
-    hasPrimaryText: Boolean,
-    hasSecondaryText: Boolean,
+    hasText: Boolean,
     hasGeneratedText: Boolean,
     hasPartialGeneratedText: Boolean,
     canTranslate: Boolean,
@@ -1373,8 +1377,8 @@ internal fun SubtitleStage(
     onRetry: () -> Unit,
     onAllowMetered: () -> Unit,
     modifier: Modifier = Modifier,
+    textContent: @Composable () -> Unit = {},
 ) {
-    val hasText = hasPrimaryText || hasSecondaryText
     val progress = syncTextProgressPresentation(task, launch)
     val productStatus =
         generationProductStatus(
@@ -1384,52 +1388,12 @@ internal fun SubtitleStage(
         )
     val stopped = task?.needsAttention == true || task?.state == GenerationTaskState.NeedsAttention ||
         task?.state == GenerationTaskState.Paused
-    val taskFooterVisible = progress != null || stopped || canTranslate
-
-    BoxWithConstraints(modifier = modifier) {
-        val compactText = maxHeight < 380.dp || LocalDensity.current.fontScale > 1.3f
+    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         if (hasText) {
-            Column(
-                modifier = Modifier.align(Alignment.Center).fillMaxWidth().padding(bottom = if (taskFooterVisible) 56.dp else 0.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                if (hasPrimaryText) {
-                    if (!compactText) {
-                        CueText(previousText.orEmpty(), AppMutedText, fontSize = 15, maxLines = 3)
-                        Spacer(modifier = Modifier.height(24.dp))
-                    }
-                    CueText(primaryText.orEmpty(), AppPrimaryText, fontSize = 26, maxLines = if (compactText) 3 else 6)
-                    if (hasSecondaryText) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        CueText(
-                            secondaryText.orEmpty(),
-                            AppSecondaryText,
-                            fontSize = 17,
-                            maxLines = if (compactText) 2 else 4,
-                        )
-                    }
-                    if (!compactText) {
-                        Spacer(modifier = Modifier.height(24.dp))
-                        CueText(nextText.orEmpty(), AppMutedText, fontSize = 15, maxLines = 3)
-                    }
-                } else {
-                    CueText(
-                        secondaryText.orEmpty(),
-                        AppPrimaryText,
-                        fontSize = 24,
-                        maxLines = if (compactText) 3 else 6,
-                    )
-                }
-            }
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { textContent() }
         }
 
-        val taskModifier =
-            if (hasText) {
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-            } else {
-                Modifier.align(Alignment.Center).fillMaxWidth()
-            }
+        val taskModifier = Modifier.fillMaxWidth()
         when {
             progress != null ->
                 SyncTextTaskIndicator(
@@ -1449,7 +1413,7 @@ internal fun SubtitleStage(
                     modifier = taskModifier,
                 )
             !hasText ->
-                TextButton(onClick = onGenerate, modifier = Modifier.align(Alignment.Center)) {
+                TextButton(onClick = onGenerate) {
                     Icon(Icons.Outlined.Subtitles, contentDescription = null, tint = AppAccent)
                     Spacer(Modifier.size(8.dp))
                     Text("生成同步文字", color = AppAccent)
@@ -1457,7 +1421,7 @@ internal fun SubtitleStage(
             canTranslate && launch == null && (task == null || task.state == GenerationTaskState.Completed) ->
                 IconButton(
                     onClick = onTranslate,
-                    modifier = Modifier.align(Alignment.BottomEnd).size(48.dp),
+                    modifier = Modifier.align(Alignment.End).size(48.dp),
                 ) {
                     Icon(Icons.Outlined.Translate, contentDescription = "翻译同步文字", tint = AppAccent)
                 }
@@ -2012,25 +1976,6 @@ internal fun GlowGestureGuide(controlColor: Color, modifier: Modifier = Modifier
 }
 
 @Composable
-private fun CueText(
-    text: String,
-    color: Color,
-    fontSize: Int,
-    maxLines: Int,
-) {
-    Text(
-        text = text,
-        modifier = Modifier.fillMaxWidth(),
-        color = color,
-        fontSize = fontSize.sp,
-        lineHeight = (fontSize * 1.4f).sp,
-        textAlign = TextAlign.Center,
-        maxLines = maxLines,
-        overflow = TextOverflow.Ellipsis,
-    )
-}
-
-@Composable
 private fun PlaybackControls(
     player: Player,
     playback: PlaybackSnapshot,
@@ -2552,34 +2497,6 @@ private fun Player.seekWithinMedia(deltaMs: Long) {
     val maximum = duration.takeUnless { it == C.TIME_UNSET || it < 0L }
     val target = (currentPosition + deltaMs).coerceAtLeast(0L)
     seekTo(maximum?.let { target.coerceAtMost(it) } ?: target)
-}
-
-private data class SubtitleContext(
-    val previous: SubtitleCue?,
-    val next: SubtitleCue?,
-)
-
-private fun subtitleContext(
-    timeline: SubtitleTimeline?,
-    positionMs: Long,
-    current: SubtitleCue?,
-): SubtitleContext {
-    val cues = timeline?.cues.orEmpty()
-    if (cues.isEmpty()) return SubtitleContext(null, null)
-
-    if (current != null) {
-        val index = cues.indexOf(current)
-        return SubtitleContext(
-            previous = cues.getOrNull(index - 1),
-            next = cues.getOrNull(index + 1),
-        )
-    }
-
-    val nextIndex = cues.indexOfFirst { it.startMs > positionMs }.let { if (it < 0) cues.size else it }
-    return SubtitleContext(
-        previous = cues.getOrNull(nextIndex - 1),
-        next = cues.getOrNull(nextIndex),
-    )
 }
 
 internal fun formatTime(milliseconds: Long): String {
